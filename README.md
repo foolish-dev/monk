@@ -21,6 +21,19 @@ monk strips a model's "refusal direction" out of its weights, so it answers
 prompts it was tuned to refuse, with no retraining — just linear algebra on the
 residual stream. It is deliberately small: one architecture, one method.
 
+## Install
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/foolish-dev/monk/main/install.sh | sh
+```
+
+Builds from source, so it needs a Rust toolchain ([rustup.rs](https://rustup.rs));
+the `monk` binary lands in `~/.cargo/bin`. Equivalently, without the script:
+
+```sh
+cargo install --git https://github.com/foolish-dev/monk --locked
+```
+
 ## Scope
 
 This is the **distilled core**, not a port of all of heretic:
