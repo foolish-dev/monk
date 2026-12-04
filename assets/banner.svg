@@ -34,7 +34,7 @@
 <circle cx="372" cy="70" r="3" fill="#d61f35"/><circle cx="372" cy="290" r="3" fill="#d61f35"/>
 <text xml:space="preserve" x="408" y="188" font-family="JetBrains Mono, JetBrainsMono Nerd Font, DejaVu Sans Mono, monospace" font-weight="800" font-size="104.0" letter-spacing="21.8" fill="#ece6da">MONK<tspan fill="#d61f35">.</tspan></text>
 <text x="412" y="238" font-family="JetBrains Mono, JetBrainsMono Nerd Font, DejaVu Sans Mono, monospace" font-size="22" letter-spacing="2.5" fill="#8d8a93">training-free language-model modification</text>
-<text x="412" y="276" font-family="JetBrains Mono, JetBrainsMono Nerd Font, DejaVu Sans Mono, monospace" font-size="16" letter-spacing="4" fill="#5d5a63">PYTHON  /  ABLITERATION  /  FORK OF HERETIC</text>
+<text x="412" y="276" font-family="JetBrains Mono, JetBrainsMono Nerd Font, DejaVu Sans Mono, monospace" font-size="16" letter-spacing="4" fill="#5d5a63">RUST  /  ABLITERATION  /  FORK OF HERETIC</text>
 <rect x="2" y="2" width="1196" height="356" rx="20" filter="url(#grain)"/>
 </g>
 <rect x="2.75" y="2.75" width="1194.5" height="354.5" rx="19.25" fill="none" stroke="#b01624" stroke-opacity="0.35" stroke-width="1.5"/>
