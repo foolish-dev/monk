@@ -1,2 +1,5 @@
 *.png binary
 *.svg text
+
+# Keep the banner assets out of GitHub's language statistics.
+assets/** linguist-documentation

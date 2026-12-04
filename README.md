@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/banner.png" alt="Monk — training-free language-model modification" width="820">
+<img src="assets/banner.png?v=rust" alt="Monk — training-free language-model modification" width="820">
 
 # Monk (Rust)
 
