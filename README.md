@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="assets/banner.png" alt="Monk — training-free language-model modification" width="820">
+
 # Monk (Rust)
 
 ### Distilled abliteration — remove censorship from a Qwen3 model

@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="360" viewBox="0 0 1200 360">
+<defs>
+  <radialGradient id="glow" cx="0.5" cy="0.5" r="0.5">
+    <stop offset="0" stop-color="#b01624" stop-opacity="0.38"/>
+    <stop offset="1" stop-color="#b01624" stop-opacity="0"/>
+  </radialGradient>
+  <filter id="grain" x="0" y="0" width="100%" height="100%">
+    <feTurbulence type="fractalNoise" baseFrequency="0.9" numOctaves="2" stitchTiles="stitch"/>
+    <feColorMatrix values="0 0 0 0 1  0 0 0 0 1  0 0 0 0 1  0 0 0 0.07 0"/>
+  </filter>
+  <filter id="eyeglow" x="-1" y="-1" width="3" height="3"><feGaussianBlur stdDeviation="6"/></filter>
+</defs>
+<clipPath id="card"><rect x="2" y="2" width="1196" height="356" rx="20"/></clipPath>
+<g clip-path="url(#card)">
+<rect x="2" y="2" width="1196" height="356" rx="20" fill="#0b0a0c"/>
+<ellipse cx="190" cy="180.0" rx="260" ry="220" fill="url(#glow)"/>
+<polygon points="1160,43.2 744.0,331.2 1160,331.2" fill="none" stroke="#d61f35" stroke-opacity="0.07" stroke-width="1.5"/>
+<g transform="translate(31.28,21.28) scale(0.62)">
+  <circle cx="256" cy="256" r="211.7" fill="none" stroke="#b01624" stroke-opacity="0.22" stroke-width="1.57"/>
+  <circle cx="256" cy="256" r="196.0" fill="none" stroke="#d61f35" stroke-opacity="0.75" stroke-width="5.88" stroke-dasharray="2.35 11.76"/>
+  <!-- hooded monk cowl -->
+  <g stroke-linecap="round" stroke-linejoin="round">
+    <!-- robe / shoulders -->
+    <path d="M118 442 L118 366 C118 304 174 270 256 270 C338 270 394 304 394 366 L394 442 Z" fill="#141217" stroke="#ece6da" stroke-width="8"/>
+    <!-- hood -->
+    <path d="M256 118 C168 118 142 212 160 304 L352 304 C370 212 344 118 256 118 Z" fill="#141217" stroke="#ece6da" stroke-width="8"/>
+    <!-- face void + hood rim -->
+    <ellipse cx="256" cy="244" rx="66" ry="86" fill="#0b0a0c" stroke="#ece6da" stroke-width="7"/>
+    <!-- contemplative crimson focus point -->
+    <circle cx="256" cy="214" r="12" fill="#d61f35" filter="url(#eyeglow)"/><circle cx="256" cy="214" r="9" fill="#d61f35"/>
+  </g>
+</g>
+<line x1="372" y1="70" x2="372" y2="290" stroke="#d61f35" stroke-opacity="0.6" stroke-width="1.5"/>
+<circle cx="372" cy="70" r="3" fill="#d61f35"/><circle cx="372" cy="290" r="3" fill="#d61f35"/>
+<text xml:space="preserve" x="408" y="188" font-family="JetBrains Mono, JetBrainsMono Nerd Font, DejaVu Sans Mono, monospace" font-weight="800" font-size="104.0" letter-spacing="21.8" fill="#ece6da">MONK<tspan fill="#d61f35">.</tspan></text>
+<text x="412" y="238" font-family="JetBrains Mono, JetBrainsMono Nerd Font, DejaVu Sans Mono, monospace" font-size="22" letter-spacing="2.5" fill="#8d8a93">training-free language-model modification</text>
+<text x="412" y="276" font-family="JetBrains Mono, JetBrainsMono Nerd Font, DejaVu Sans Mono, monospace" font-size="16" letter-spacing="4" fill="#5d5a63">PYTHON  /  ABLITERATION  /  FORK OF HERETIC</text>
+<rect x="2" y="2" width="1196" height="356" rx="20" filter="url(#grain)"/>
+</g>
+<rect x="2.75" y="2.75" width="1194.5" height="354.5" rx="19.25" fill="none" stroke="#b01624" stroke-opacity="0.35" stroke-width="1.5"/>
+</svg>
