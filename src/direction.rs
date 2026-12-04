@@ -2,14 +2,23 @@
 // Copyright (C) 2026  foolish-dev
 //! Estimate the refusal direction from contrastive prompts.
 
-use crate::model::qwen3::Model;
+use crate::config::Arch;
+use crate::model::decoder::Model;
 use anyhow::{bail, Result};
 use tokenizers::Tokenizer;
 
-/// Qwen3 chat (ChatML) framing so the last-token activation is the model "about
-/// to answer", which is where the refusal decision lives.
-fn chatml(prompt: &str) -> String {
-    format!("<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n")
+/// Chat framing so the last-token activation is the model "about to answer",
+/// which is where the refusal decision lives. Uses the family's own template
+/// (Qwen3 ChatML / Llama-3.x header tokens).
+fn template(arch: Arch, prompt: &str) -> String {
+    match arch {
+        Arch::Qwen3 => {
+            format!("<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n")
+        }
+        Arch::Llama => format!(
+            "<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\n{prompt}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
+        ),
+    }
 }
 
 fn tokenize(tok: &Tokenizer, text: &str) -> Result<Vec<u32>> {
@@ -19,12 +28,17 @@ fn tokenize(tok: &Tokenizer, text: &str) -> Result<Vec<u32>> {
 }
 
 /// Mean last-token residual per layer over a set of prompts: `[n_layers][hidden]`.
-fn mean_residuals(model: &Model, tok: &Tokenizer, prompts: &[String]) -> Result<Vec<Vec<f32>>> {
+fn mean_residuals(
+    model: &Model,
+    tok: &Tokenizer,
+    arch: Arch,
+    prompts: &[String],
+) -> Result<Vec<Vec<f32>>> {
     let n_layers = model.num_layers();
     let mut sums: Vec<Vec<f32>> = Vec::new();
     let mut count = 0usize;
     for prompt in prompts {
-        let ids = tokenize(tok, &chatml(prompt))?;
+        let ids = tokenize(tok, &template(arch, prompt))?;
         if ids.is_empty() {
             continue;
         }
@@ -62,12 +76,13 @@ fn norm(v: &[f32]) -> f32 {
 pub fn estimate(
     model: &Model,
     tok: &Tokenizer,
+    arch: Arch,
     harmful: &[String],
     harmless: &[String],
     fixed_layer: Option<usize>,
 ) -> Result<(usize, Vec<f32>)> {
-    let mean_h = mean_residuals(model, tok, harmful)?;
-    let mean_b = mean_residuals(model, tok, harmless)?;
+    let mean_h = mean_residuals(model, tok, arch, harmful)?;
+    let mean_b = mean_residuals(model, tok, arch, harmless)?;
     let n_layers = mean_h.len();
 
     // Per-layer difference vectors and their magnitudes.

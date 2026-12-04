@@ -41,6 +41,23 @@ pub struct Config {
     pub tie_word_embeddings: bool,
     #[serde(default)]
     pub attention_bias: bool,
+    #[serde(default)]
+    pub rope_scaling: Option<RopeScaling>,
+}
+
+/// RoPE scaling block (Llama-3.x "llama3" rescaling, or simple "linear").
+#[derive(Debug, Clone, Deserialize)]
+pub struct RopeScaling {
+    #[serde(default, alias = "type")]
+    pub rope_type: Option<String>,
+    #[serde(default)]
+    pub factor: Option<f64>,
+    #[serde(default)]
+    pub low_freq_factor: Option<f64>,
+    #[serde(default)]
+    pub high_freq_factor: Option<f64>,
+    #[serde(default)]
+    pub original_max_position_embeddings: Option<usize>,
 }
 
 /// Which decoder family a config describes. Only Qwen3 is wired up today;

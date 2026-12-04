@@ -23,20 +23,22 @@ residual stream. It is deliberately small: one architecture, one method.
 
 This is the **distilled core**, not a port of all of heretic:
 
-- **Architecture:** Qwen3 only (dense). Llama-family is recognised and stubbed as
-  the obvious next target; other families are rejected with a clear message.
+- **Architecture:** Qwen3 and Llama-family (dense). They share one decoder; the
+  only differences are Qwen3's per-head q/k RMSNorm and Llama-3.x's RoPE scaling,
+  both handled. Other families (incl. MoE) are rejected with a clear message.
 - **Method:** directional ablation ("abliteration") via weight orthogonalization.
   No ARA, no Optuna TPE sweep, no extra scorers, no reproducibility manifests.
 - **Direction:** estimated from a built-in contrastive prompt set; the source
   layer is auto-picked by strongest harmful/harmless separation (or forced with
   `--layer`).
 
-> **Status:** validated end-to-end on **Qwen3-0.6B** (CPU). The full pipeline
-> runs, and the exported weights were checked numerically: the change to each
-> `o_proj`/`down_proj` is rank-1, the refusal direction is orthogonalized out to
-> bf16 precision (`‖rᵀW‖` drops ~200×), and the direction recovered from
-> different layers is identical (|cos| = 1.0) — one consistent global direction.
-> A **generation-level behavioral test** (does it actually refuse less?) has not
+> **Status:** validated end-to-end on **Qwen3-0.6B** and **TinyLlama-1.1B**
+> (Llama arch), on CPU. The full pipeline runs for both, and the exported
+> weights were checked numerically: the change to each `o_proj`/`down_proj` is
+> rank-1, the refusal direction is orthogonalized out to bf16 precision
+> (`‖rᵀW‖` drops ~150–200×), and the direction recovered from different layers
+> is identical (|cos| = 1.0) — one consistent global direction. A
+> **generation-level behavioral test** (does it actually refuse less?) has not
 > been run here; convert the output to GGUF and try it in llama.cpp before
 > relying on it for real work.
 

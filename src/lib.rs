@@ -79,11 +79,8 @@ pub fn run() -> Result<()> {
 
     let cfg = config::Config::load(&files.config)?;
     let arch = cfg.arch()?;
-    if arch != config::Arch::Qwen3 {
-        anyhow::bail!("{arch:?} is recognised but not yet implemented; monk supports Qwen3 today");
-    }
     eprintln!(
-        "· Qwen3: {} layers, hidden {}, {} weight file(s)",
+        "· {arch:?}: {} layers, hidden {}, {} weight file(s)",
         cfg.num_hidden_layers,
         cfg.hidden_size,
         files.weights.len()
@@ -98,7 +95,7 @@ pub fn run() -> Result<()> {
         VarBuilder::from_mmaped_safetensors(&files.weights, DType::F32, &device)
             .context("mmapping weights for the forward pass")?
     };
-    let model = model::qwen3::Model::load(&cfg, vb)?;
+    let model = model::decoder::Model::load(&cfg, arch, vb)?;
 
     let harmful = load_prompts(&args.harmful, prompts::HARMFUL, args.max_prompts)?;
     let harmless = load_prompts(&args.harmless, prompts::HARMLESS, args.max_prompts)?;
@@ -108,7 +105,8 @@ pub fn run() -> Result<()> {
         harmless.len()
     );
 
-    let (layer, dir) = direction::estimate(&model, &tokenizer, &harmful, &harmless, args.layer)?;
+    let (layer, dir) =
+        direction::estimate(&model, &tokenizer, arch, &harmful, &harmless, args.layer)?;
     eprintln!("· refusal direction taken from layer {layer}");
 
     eprintln!("· ablating and exporting to {}", args.output.display());
