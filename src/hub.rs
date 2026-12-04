@@ -68,20 +68,59 @@ fn resolve_local(dir: &Path) -> Result<ModelFiles> {
     })
 }
 
-fn resolve_hub(repo_id: &str) -> Result<ModelFiles> {
-    let api = hf_hub::api::sync::ApiBuilder::new()
-        .build()
-        .context("building Hugging Face API client")?;
-    let repo = api.model(repo_id.to_string());
+fn cache_dir(repo_id: &str) -> Result<PathBuf> {
+    let base = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let dir = base.join(".cache/monk").join(repo_id);
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
 
-    let config = repo.get("config.json").context("fetching config.json")?;
-    let tokenizer = repo.get("tokenizer.json").context("fetching tokenizer.json")?;
+/// GET `https://huggingface.co/{repo}/resolve/main/{file}` into the cache,
+/// following redirects (ureq resolves both relative and absolute `Location`s).
+/// Returns the cached path, or `Ok(None)` on a 404.
+fn fetch(repo_id: &str, dir: &Path, file: &str) -> Result<Option<PathBuf>> {
+    let dest = dir.join(file);
+    if let Some(parent) = dest.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    if dest.exists() {
+        return Ok(Some(dest));
+    }
+    let url = format!("https://huggingface.co/{repo_id}/resolve/main/{file}");
+    match ureq::get(&url).call() {
+        Ok(resp) => {
+            let tmp = dest.with_extension("part");
+            let mut reader = resp.into_reader();
+            let mut out = std::fs::File::create(&tmp)?;
+            std::io::copy(&mut reader, &mut out)?;
+            drop(out);
+            std::fs::rename(&tmp, &dest)?;
+            Ok(Some(dest))
+        }
+        Err(ureq::Error::Status(404, _)) => Ok(None),
+        Err(e) => Err(anyhow::anyhow!("fetching {file}: {e}")),
+    }
+}
+
+fn require(repo_id: &str, dir: &Path, file: &str) -> Result<PathBuf> {
+    fetch(repo_id, dir, file)?
+        .with_context(|| format!("{file} not found in {repo_id}"))
+}
+
+fn resolve_hub(repo_id: &str) -> Result<ModelFiles> {
+    let dir = cache_dir(repo_id)?;
+    eprintln!("· fetching {repo_id} into {}", dir.display());
+
+    let config = require(repo_id, &dir, "config.json")?;
+    let tokenizer = require(repo_id, &dir, "tokenizer.json")?;
 
     // Weights: a sharded model has an index listing the shards; otherwise there
     // is a single model.safetensors.
     let mut weights = Vec::new();
-    match repo.get("model.safetensors.index.json") {
-        Ok(index_path) => {
+    match fetch(repo_id, &dir, "model.safetensors.index.json")? {
+        Some(index_path) => {
             let text = std::fs::read_to_string(&index_path)?;
             let index: serde_json::Value = serde_json::from_str(&text)?;
             let mut shards: Vec<String> = index["weight_map"]
@@ -94,20 +133,15 @@ fn resolve_hub(repo_id: &str) -> Result<ModelFiles> {
                 bail!("model.safetensors.index.json has an empty weight_map");
             }
             for shard in shards {
-                weights.push(repo.get(&shard).with_context(|| format!("fetching {shard}"))?);
+                weights.push(require(repo_id, &dir, &shard)?);
             }
         }
-        Err(_) => {
-            weights.push(
-                repo.get("model.safetensors")
-                    .context("fetching model.safetensors (no shard index found)")?,
-            );
-        }
+        None => weights.push(require(repo_id, &dir, "model.safetensors")?),
     }
 
     let aux = AUX_FILES
         .iter()
-        .filter_map(|f| repo.get(f).ok())
+        .filter_map(|f| fetch(repo_id, &dir, f).ok().flatten())
         .collect();
 
     Ok(ModelFiles {

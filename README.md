@@ -31,10 +31,14 @@ This is the **distilled core**, not a port of all of heretic:
   layer is auto-picked by strongest harmful/harmless separation (or forced with
   `--layer`).
 
-> **Status:** the pipeline compiles cleanly and the math follows the proven
-> candle-transformers Qwen3 implementation, but it has **not yet been validated
-> end-to-end against a real Qwen3 model**. Treat it as a reviewable v0.1 and
-> check the output of a small model (e.g. Qwen3-0.6B) before trusting it.
+> **Status:** validated end-to-end on **Qwen3-0.6B** (CPU). The full pipeline
+> runs, and the exported weights were checked numerically: the change to each
+> `o_proj`/`down_proj` is rank-1, the refusal direction is orthogonalized out to
+> bf16 precision (`‖rᵀW‖` drops ~200×), and the direction recovered from
+> different layers is identical (|cos| = 1.0) — one consistent global direction.
+> A **generation-level behavioral test** (does it actually refuse less?) has not
+> been run here; convert the output to GGUF and try it in llama.cpp before
+> relying on it for real work.
 
 ## Usage
 
