@@ -248,6 +248,8 @@ impl Layer {
 pub struct Model {
     embed: Embedding,
     layers: Vec<Layer>,
+    norm: RmsNorm,
+    lm_head: Linear,
     device: Device,
     dtype: DType,
 }
@@ -267,9 +269,18 @@ impl Model {
         for i in 0..cfg.num_hidden_layers {
             layers.push(Layer::new(cfg, arch, rotary.clone(), vl.pp(i))?);
         }
+        let norm = rms_norm(cfg.hidden_size, cfg.rms_norm_eps, vb.pp("model.norm"))?;
+        // Tied models reuse the embedding matrix as the output projection.
+        let lm_head = if cfg.tie_word_embeddings {
+            Linear::new(embed.embeddings().clone(), None)
+        } else {
+            linear_no_bias(cfg.hidden_size, cfg.vocab_size, vb.pp("lm_head"))?
+        };
         Ok(Self {
             embed,
             layers,
+            norm,
+            lm_head,
             device: vb.device().clone(),
             dtype: vb.dtype(),
         })
@@ -301,6 +312,21 @@ impl Model {
             out.push(last.to_dtype(DType::F32)?);
         }
         Ok(out)
+    }
+
+    /// Run one prompt and return the next-token logits, shape `(vocab,)`, f32.
+    /// No KV cache — callers re-prefill the growing sequence each step.
+    pub fn logits_last(&self, tokens: &[u32]) -> Result<Tensor> {
+        let seq = tokens.len();
+        let input = Tensor::from_vec(tokens.to_vec(), (1, seq), &self.device)?;
+        let mask = self.causal_mask(seq)?;
+        let mut h = self.embed.forward(&input)?;
+        for layer in &self.layers {
+            h = layer.forward(&h, &mask)?;
+        }
+        let last = h.narrow(1, seq - 1, 1)?; // (1, 1, hidden)
+        let logits = self.lm_head.forward(&self.norm.forward(&last)?)?; // (1, 1, vocab)
+        Ok(logits.squeeze(1)?.squeeze(0)?.to_dtype(DType::F32)?)
     }
 
     pub fn num_layers(&self) -> usize {

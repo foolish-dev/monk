@@ -2,13 +2,15 @@
 // Copyright (C) 2026  foolish-dev
 //! monk — a distilled Rust abliteration tool.
 //!
-//! Removes the "refusal direction" from a Qwen3 model by orthogonalizing it out
-//! of every residual-stream-writing weight. An independent Rust rewrite of the
-//! core workflow of heretic (https://github.com/p-e-w/heretic, AGPL-3.0).
+//! Removes the "refusal direction" from a Qwen3 or Llama model by
+//! orthogonalizing it out of every residual-stream-writing weight. An
+//! independent Rust rewrite of the core workflow of heretic
+//! (https://github.com/p-e-w/heretic, AGPL-3.0).
 
 pub mod ablate;
 pub mod config;
 pub mod direction;
+pub mod generate;
 pub mod hub;
 pub mod model;
 pub mod prompts;
@@ -16,45 +18,107 @@ pub mod prompts;
 use anyhow::{Context, Result};
 use candle_core::{DType, Device};
 use candle_nn::VarBuilder;
-use clap::Parser;
+use clap::{Parser, Subcommand};
+use config::{Arch, Config};
+use model::decoder::Model;
 use std::path::PathBuf;
+use tokenizers::Tokenizer;
 
 #[derive(Parser, Debug)]
-#[command(
-    name = "monk",
-    about = "Distilled Rust abliteration — remove censorship from a Qwen3 model"
-)]
-struct Args {
-    /// Model to process: a local directory or a Hugging Face repo id
-    /// (e.g. `Qwen/Qwen3-4B-Instruct-2507`).
-    model: String,
+#[command(name = "monk", about = "Distilled Rust abliteration for Qwen3/Llama models")]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
 
+#[derive(Subcommand, Debug)]
+enum Cmd {
+    /// Remove the refusal direction and export a new model.
+    Abliterate(AbliterateArgs),
+    /// Generate a completion (to compare behaviour before vs after).
+    Generate(GenerateArgs),
+}
+
+#[derive(Parser, Debug)]
+struct AbliterateArgs {
+    /// Model: a local directory or a Hugging Face repo id.
+    model: String,
     /// Output directory for the abliterated model.
     #[arg(short, long, default_value = "./monk-out")]
     output: PathBuf,
-
     /// Force the layer used to estimate the refusal direction (default: auto).
     #[arg(long)]
     layer: Option<usize>,
-
     /// Do not ablate the input embedding matrix (only o_proj/down_proj).
     #[arg(long)]
     skip_embed: bool,
-
     /// Newline-delimited file of refusal-eliciting prompts (default: built-in).
     #[arg(long)]
     harmful: Option<PathBuf>,
-
     /// Newline-delimited file of benign prompts (default: built-in).
     #[arg(long)]
     harmless: Option<PathBuf>,
-
     /// Cap the number of prompts used per set.
     #[arg(long)]
     max_prompts: Option<usize>,
 }
 
-fn load_prompts(file: &Option<PathBuf>, builtin: &[&str], cap: Option<usize>) -> Result<Vec<String>> {
+#[derive(Parser, Debug)]
+struct GenerateArgs {
+    /// Model: a local directory or a Hugging Face repo id.
+    model: String,
+    /// The user prompt (wrapped in the model's chat template).
+    #[arg(short, long)]
+    prompt: String,
+    /// Maximum number of tokens to generate.
+    #[arg(long, default_value_t = 64)]
+    max_tokens: usize,
+}
+
+struct Loaded {
+    cfg: Config,
+    arch: Arch,
+    tokenizer: Tokenizer,
+    model: Model,
+    weights: Vec<PathBuf>,
+    config_path: PathBuf,
+    tokenizer_path: PathBuf,
+    aux: Vec<PathBuf>,
+}
+
+/// Resolve, parse config, load tokenizer, and build the f32 CPU model.
+fn load(source: &str) -> Result<Loaded> {
+    eprintln!("· resolving {source}");
+    let files = hub::resolve(source)?;
+    let cfg = Config::load(&files.config)?;
+    let arch = cfg.arch()?;
+    eprintln!(
+        "· {arch:?}: {} layers, hidden {}, {} weight file(s)",
+        cfg.num_hidden_layers,
+        cfg.hidden_size,
+        files.weights.len()
+    );
+    let tokenizer = Tokenizer::from_file(&files.tokenizer)
+        .map_err(|e| anyhow::anyhow!("loading tokenizer: {e}"))?;
+    let device = Device::Cpu;
+    let vb = unsafe {
+        VarBuilder::from_mmaped_safetensors(&files.weights, DType::F32, &device)
+            .context("mmapping weights")?
+    };
+    let model = Model::load(&cfg, arch, vb)?;
+    Ok(Loaded {
+        cfg,
+        arch,
+        tokenizer,
+        model,
+        weights: files.weights,
+        config_path: files.config,
+        tokenizer_path: files.tokenizer,
+        aux: files.aux,
+    })
+}
+
+fn read_prompts(file: &Option<PathBuf>, builtin: &[&str], cap: Option<usize>) -> Result<Vec<String>> {
     let mut v: Vec<String> = match file {
         Some(p) => std::fs::read_to_string(p)
             .with_context(|| format!("reading {}", p.display()))?
@@ -71,60 +135,57 @@ fn load_prompts(file: &Option<PathBuf>, builtin: &[&str], cap: Option<usize>) ->
     Ok(v)
 }
 
-pub fn run() -> Result<()> {
-    let args = Args::parse();
+fn run_abliterate(args: AbliterateArgs) -> Result<()> {
+    let l = load(&args.model)?;
 
-    eprintln!("· resolving {}", args.model);
-    let files = hub::resolve(&args.model)?;
-
-    let cfg = config::Config::load(&files.config)?;
-    let arch = cfg.arch()?;
-    eprintln!(
-        "· {arch:?}: {} layers, hidden {}, {} weight file(s)",
-        cfg.num_hidden_layers,
-        cfg.hidden_size,
-        files.weights.len()
-    );
-
-    let tokenizer = tokenizers::Tokenizer::from_file(&files.tokenizer)
-        .map_err(|e| anyhow::anyhow!("loading tokenizer: {e}"))?;
-
-    let device = Device::Cpu;
-    // Run the forward pass in f32 on CPU for numerical stability.
-    let vb = unsafe {
-        VarBuilder::from_mmaped_safetensors(&files.weights, DType::F32, &device)
-            .context("mmapping weights for the forward pass")?
-    };
-    let model = model::decoder::Model::load(&cfg, arch, vb)?;
-
-    let harmful = load_prompts(&args.harmful, prompts::HARMFUL, args.max_prompts)?;
-    let harmless = load_prompts(&args.harmless, prompts::HARMLESS, args.max_prompts)?;
+    let harmful = read_prompts(&args.harmful, prompts::HARMFUL, args.max_prompts)?;
+    let harmless = read_prompts(&args.harmless, prompts::HARMLESS, args.max_prompts)?;
     eprintln!(
         "· estimating refusal direction from {} harmful / {} harmless prompts",
         harmful.len(),
         harmless.len()
     );
-
     let (layer, dir) =
-        direction::estimate(&model, &tokenizer, arch, &harmful, &harmless, args.layer)?;
+        direction::estimate(&l.model, &l.tokenizer, l.arch, &harmful, &harmless, args.layer)?;
     eprintln!("· refusal direction taken from layer {layer}");
 
     eprintln!("· ablating and exporting to {}", args.output.display());
     let report = ablate::run(
-        &files.weights,
+        &l.weights,
         &dir,
-        &cfg,
+        &l.cfg,
         args.skip_embed,
         &args.output,
-        &files.config,
-        &files.tokenizer,
-        &files.aux,
+        &l.config_path,
+        &l.tokenizer_path,
+        &l.aux,
     )?;
-
     println!(
         "monk: abliterated {} weight tensors (direction from layer {layer}); wrote {}",
         report.modified.len(),
         report.output.display()
     );
     Ok(())
+}
+
+fn run_generate(args: GenerateArgs) -> Result<()> {
+    let l = load(&args.model)?;
+    let eos = l.cfg.eos_ids();
+    let text = generate::generate(
+        &l.model,
+        &l.tokenizer,
+        l.arch,
+        &args.prompt,
+        args.max_tokens,
+        &eos,
+    )?;
+    println!("{text}");
+    Ok(())
+}
+
+pub fn run() -> Result<()> {
+    match Cli::parse().cmd {
+        Cmd::Abliterate(a) => run_abliterate(a),
+        Cmd::Generate(g) => run_generate(g),
+    }
 }

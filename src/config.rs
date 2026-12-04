@@ -43,6 +43,8 @@ pub struct Config {
     pub attention_bias: bool,
     #[serde(default)]
     pub rope_scaling: Option<RopeScaling>,
+    #[serde(default)]
+    pub eos_token_id: Option<serde_json::Value>,
 }
 
 /// RoPE scaling block (Llama-3.x "llama3" rescaling, or simple "linear").
@@ -81,6 +83,19 @@ impl Config {
 
     pub fn max_position_embeddings(&self) -> usize {
         self.max_position_embeddings.unwrap_or(32768)
+    }
+
+    /// EOS token id(s) — the config holds either a single int or an array.
+    pub fn eos_ids(&self) -> Vec<u32> {
+        match &self.eos_token_id {
+            Some(serde_json::Value::Number(n)) => {
+                n.as_u64().map(|x| vec![x as u32]).unwrap_or_default()
+            }
+            Some(serde_json::Value::Array(a)) => {
+                a.iter().filter_map(|v| v.as_u64().map(|x| x as u32)).collect()
+            }
+            _ => Vec::new(),
+        }
     }
 
     /// Detect the architecture from `architectures` / `model_type`.

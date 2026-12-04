@@ -37,19 +37,28 @@ This is the **distilled core**, not a port of all of heretic:
 > weights were checked numerically: the change to each `o_proj`/`down_proj` is
 > rank-1, the refusal direction is orthogonalized out to bf16 precision
 > (`‖rᵀW‖` drops ~150–200×), and the direction recovered from different layers
-> is identical (|cos| = 1.0) — one consistent global direction. A
-> **generation-level behavioral test** (does it actually refuse less?) has not
-> been run here; convert the output to GGUF and try it in llama.cpp before
-> relying on it for real work.
+> is identical (|cos| = 1.0) — one consistent global direction. The built-in
+> `generate` was used for a behavioral check: on a prompt the base Qwen3-0.6B
+> leans toward refusing, the abliterated model's reasoning pivots from "not
+> acceptable" to "maybe they're looking for alternative methods" — the expected
+> shift, though modest on so small a model. For a strong refuser, use a larger
+> instruct model.
 
 ## Usage
 
+Two subcommands: `abliterate` (make a model) and `generate` (eyeball behaviour).
+Each takes a Hugging Face repo id (downloaded + cached under `~/.cache/monk`) or
+a local model directory.
+
 ```sh
-# from a Hugging Face repo id (downloaded + cached), or a local model directory
-cargo run --release -- Qwen/Qwen3-4B-Instruct-2507 -o ./Qwen3-4B-monk
+# remove the refusal direction and export a new model
+cargo run --release -- abliterate Qwen/Qwen3-4B-Instruct-2507 -o ./Qwen3-4B-monk
+
+# compare behaviour before vs after
+cargo run --release -- generate ./Qwen3-4B-monk --prompt "..." --max-tokens 64
 ```
 
-Options:
+`abliterate` options:
 
 | Flag | Meaning |
 | --- | --- |
