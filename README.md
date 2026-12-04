@@ -58,7 +58,15 @@ cargo run --release -- abliterate Qwen/Qwen3-4B-Instruct-2507 -o ./Qwen3-4B-monk
 
 # compare behaviour before vs after
 cargo run --release -- generate ./Qwen3-4B-monk --prompt "..." --max-tokens 64
+
+# or drive abliterate from an interactive terminal UI (ratatui)
+cargo run --release -- tui            # optionally: tui Qwen/Qwen3-4B-Instruct-2507
 ```
+
+The `tui` is a small form (model / output / layer / skip-embed) that runs the
+pipeline on a worker thread and streams the log + a progress gauge live. Move
+with Tab/↑↓, edit by typing, Space toggles skip-embed, Enter on **Run** starts,
+Esc quits.
 
 `abliterate` options:
 

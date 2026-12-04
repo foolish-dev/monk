@@ -26,12 +26,12 @@ const AUX_FILES: &[&str] = &[
 ];
 
 /// `source` is either an existing local directory or a `owner/name` Hub repo id.
-pub fn resolve(source: &str) -> Result<ModelFiles> {
+pub fn resolve(source: &str, report: &dyn Fn(crate::report::Event)) -> Result<ModelFiles> {
     let p = Path::new(source);
     if p.is_dir() {
         resolve_local(p)
     } else {
-        resolve_hub(source)
+        resolve_hub(source, report)
     }
 }
 
@@ -109,9 +109,9 @@ fn require(repo_id: &str, dir: &Path, file: &str) -> Result<PathBuf> {
         .with_context(|| format!("{file} not found in {repo_id}"))
 }
 
-fn resolve_hub(repo_id: &str) -> Result<ModelFiles> {
+fn resolve_hub(repo_id: &str, report: &dyn Fn(crate::report::Event)) -> Result<ModelFiles> {
     let dir = cache_dir(repo_id)?;
-    eprintln!("· fetching {repo_id} into {}", dir.display());
+    crate::report::log(report, format!("fetching {repo_id} into {}", dir.display()));
 
     let config = require(repo_id, &dir, "config.json")?;
     let tokenizer = require(repo_id, &dir, "tokenizer.json")?;

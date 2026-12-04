@@ -14,6 +14,8 @@ pub mod generate;
 pub mod hub;
 pub mod model;
 pub mod prompts;
+pub mod report;
+pub mod tui;
 
 use anyhow::{Context, Result};
 use candle_core::{DType, Device};
@@ -21,6 +23,7 @@ use candle_nn::VarBuilder;
 use clap::{Parser, Subcommand};
 use config::{Arch, Config};
 use model::decoder::Model;
+use report::{log, Event};
 use std::path::PathBuf;
 use tokenizers::Tokenizer;
 
@@ -37,6 +40,8 @@ enum Cmd {
     Abliterate(AbliterateArgs),
     /// Generate a completion (to compare behaviour before vs after).
     Generate(GenerateArgs),
+    /// Interactive terminal UI for the abliterate workflow.
+    Tui(TuiArgs),
 }
 
 #[derive(Parser, Debug)]
@@ -75,6 +80,24 @@ struct GenerateArgs {
     max_tokens: usize,
 }
 
+#[derive(Parser, Debug)]
+struct TuiArgs {
+    /// Optionally pre-fill the model field.
+    model: Option<String>,
+}
+
+/// Inputs for an abliteration run, decoupled from the CLI so the TUI can build
+/// them too.
+pub struct AbliterateParams {
+    pub model: String,
+    pub output: PathBuf,
+    pub layer: Option<usize>,
+    pub skip_embed: bool,
+    pub harmful: Option<PathBuf>,
+    pub harmless: Option<PathBuf>,
+    pub max_prompts: Option<usize>,
+}
+
 struct Loaded {
     cfg: Config,
     arch: Arch,
@@ -87,16 +110,19 @@ struct Loaded {
 }
 
 /// Resolve, parse config, load tokenizer, and build the f32 CPU model.
-fn load(source: &str) -> Result<Loaded> {
-    eprintln!("· resolving {source}");
-    let files = hub::resolve(source)?;
+fn load(source: &str, report: &dyn Fn(Event)) -> Result<Loaded> {
+    log(report, format!("resolving {source}"));
+    let files = hub::resolve(source, report)?;
     let cfg = Config::load(&files.config)?;
     let arch = cfg.arch()?;
-    eprintln!(
-        "· {arch:?}: {} layers, hidden {}, {} weight file(s)",
-        cfg.num_hidden_layers,
-        cfg.hidden_size,
-        files.weights.len()
+    log(
+        report,
+        format!(
+            "{arch:?}: {} layers, hidden {}, {} weight file(s)",
+            cfg.num_hidden_layers,
+            cfg.hidden_size,
+            files.weights.len()
+        ),
     );
     let tokenizer = Tokenizer::from_file(&files.tokenizer)
         .map_err(|e| anyhow::anyhow!("loading tokenizer: {e}"))?;
@@ -135,41 +161,85 @@ fn read_prompts(file: &Option<PathBuf>, builtin: &[&str], cap: Option<usize>) ->
     Ok(v)
 }
 
-fn run_abliterate(args: AbliterateArgs) -> Result<()> {
-    let l = load(&args.model)?;
+/// The full abliteration pipeline, reporting progress through `report`.
+pub fn abliterate(p: &AbliterateParams, report: &dyn Fn(Event)) -> Result<ablate::Report> {
+    let l = load(&p.model, report)?;
 
-    let harmful = read_prompts(&args.harmful, prompts::HARMFUL, args.max_prompts)?;
-    let harmless = read_prompts(&args.harmless, prompts::HARMLESS, args.max_prompts)?;
-    eprintln!(
-        "· estimating refusal direction from {} harmful / {} harmless prompts",
-        harmful.len(),
-        harmless.len()
+    let harmful = read_prompts(&p.harmful, prompts::HARMFUL, p.max_prompts)?;
+    let harmless = read_prompts(&p.harmless, prompts::HARMLESS, p.max_prompts)?;
+    log(
+        report,
+        format!(
+            "estimating refusal direction from {} harmful / {} harmless prompts",
+            harmful.len(),
+            harmless.len()
+        ),
     );
-    let (layer, dir) =
-        direction::estimate(&l.model, &l.tokenizer, l.arch, &harmful, &harmless, args.layer)?;
-    eprintln!("· refusal direction taken from layer {layer}");
+    let (layer, dir) = direction::estimate(
+        &l.model,
+        &l.tokenizer,
+        l.arch,
+        &harmful,
+        &harmless,
+        p.layer,
+        report,
+    )?;
+    log(report, format!("refusal direction taken from layer {layer}"));
 
-    eprintln!("· ablating and exporting to {}", args.output.display());
-    let report = ablate::run(
+    log(report, format!("ablating and exporting to {}", p.output.display()));
+    let out = ablate::run(
         &l.weights,
         &dir,
         &l.cfg,
-        args.skip_embed,
-        &args.output,
+        p.skip_embed,
+        &p.output,
         &l.config_path,
         &l.tokenizer_path,
         &l.aux,
     )?;
+    log(
+        report,
+        format!(
+            "done — {} tensors abliterated (layer {layer}); wrote {}",
+            out.modified.len(),
+            out.output.display()
+        ),
+    );
+    Ok(out)
+}
+
+fn stderr_reporter(ev: Event) {
+    match ev {
+        Event::Log(m) => eprintln!("· {m}"),
+        Event::Progress { done, total } => {
+            if done == total || done % 8 == 0 {
+                eprintln!("· prompts {done}/{total}");
+            }
+        }
+    }
+}
+
+fn run_abliterate(args: AbliterateArgs) -> Result<()> {
+    let params = AbliterateParams {
+        model: args.model,
+        output: args.output,
+        layer: args.layer,
+        skip_embed: args.skip_embed,
+        harmful: args.harmful,
+        harmless: args.harmless,
+        max_prompts: args.max_prompts,
+    };
+    let out = abliterate(&params, &stderr_reporter)?;
     println!(
-        "monk: abliterated {} weight tensors (direction from layer {layer}); wrote {}",
-        report.modified.len(),
-        report.output.display()
+        "monk: abliterated {} weight tensors; wrote {}",
+        out.modified.len(),
+        out.output.display()
     );
     Ok(())
 }
 
 fn run_generate(args: GenerateArgs) -> Result<()> {
-    let l = load(&args.model)?;
+    let l = load(&args.model, &stderr_reporter)?;
     let eos = l.cfg.eos_ids();
     let text = generate::generate(
         &l.model,
@@ -187,5 +257,6 @@ pub fn run() -> Result<()> {
     match Cli::parse().cmd {
         Cmd::Abliterate(a) => run_abliterate(a),
         Cmd::Generate(g) => run_generate(g),
+        Cmd::Tui(t) => tui::run(t.model),
     }
 }

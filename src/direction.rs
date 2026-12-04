@@ -4,6 +4,7 @@
 
 use crate::config::Arch;
 use crate::model::decoder::Model;
+use crate::report::Event;
 use anyhow::{bail, Result};
 use tokenizers::Tokenizer;
 
@@ -28,17 +29,23 @@ fn tokenize(tok: &Tokenizer, text: &str) -> Result<Vec<u32>> {
 }
 
 /// Mean last-token residual per layer over a set of prompts: `[n_layers][hidden]`.
+#[allow(clippy::too_many_arguments)]
 fn mean_residuals(
     model: &Model,
     tok: &Tokenizer,
     arch: Arch,
     prompts: &[String],
+    report: &dyn Fn(Event),
+    done: &mut usize,
+    total: usize,
 ) -> Result<Vec<Vec<f32>>> {
     let n_layers = model.num_layers();
     let mut sums: Vec<Vec<f32>> = Vec::new();
     let mut count = 0usize;
     for prompt in prompts {
         let ids = tokenize(tok, &template(arch, prompt))?;
+        *done += 1;
+        report(Event::Progress { done: *done, total });
         if ids.is_empty() {
             continue;
         }
@@ -80,9 +87,12 @@ pub fn estimate(
     harmful: &[String],
     harmless: &[String],
     fixed_layer: Option<usize>,
+    report: &dyn Fn(Event),
 ) -> Result<(usize, Vec<f32>)> {
-    let mean_h = mean_residuals(model, tok, arch, harmful)?;
-    let mean_b = mean_residuals(model, tok, arch, harmless)?;
+    let total = harmful.len() + harmless.len();
+    let mut done = 0usize;
+    let mean_h = mean_residuals(model, tok, arch, harmful, report, &mut done, total)?;
+    let mean_b = mean_residuals(model, tok, arch, harmless, report, &mut done, total)?;
     let n_layers = mean_h.len();
 
     // Per-layer difference vectors and their magnitudes.
