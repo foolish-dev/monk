@@ -25,6 +25,9 @@ use serde::Deserialize;
 fn default_rms_eps() -> f64 {
     1e-6
 }
+fn default_true() -> bool {
+    true
+}
 // Qwen4's text_config does not carry `rope_theta`; the real value is resolved
 // in the (not-yet-written) decoder phase. This neutral default only keeps
 // config parsing total until then.
@@ -61,6 +64,10 @@ pub struct Qwen4TextConfig {
     pub num_experts_per_tok: usize,
     pub moe_intermediate_size: usize,
     pub shared_expert_intermediate_size: usize,
+    /// Whether the top-k routing weights are renormalised to sum to 1. Absent
+    /// from the Qwen4-35B-A3B config.json; the config class default is `true`.
+    #[serde(default = "default_true")]
+    pub norm_topk_prob: bool,
 
     // --- Hybrid attention schedule ---
     /// Every `full_attention_interval`-th layer uses full attention; the rest
@@ -180,6 +187,8 @@ mod tests {
             (t.indexer_budget, t.indexer_head_dim, t.indexer_n_heads),
             (2048, 128, 4)
         );
+        // Absent from the fixture (as in the real config) -> class default true.
+        assert!(t.norm_topk_prob);
     }
 
     #[test]

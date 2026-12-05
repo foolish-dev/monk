@@ -2,3 +2,4 @@
 // Copyright (C) 2026  foolish-dev
 pub mod decoder;
 pub mod qwen4;
+pub mod qwen4_moe;
