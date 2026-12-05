@@ -3,3 +3,4 @@
 pub mod decoder;
 pub mod qwen4;
 pub mod qwen4_moe;
+pub mod qwen4_norm;
