@@ -171,6 +171,19 @@ pub struct Qwen4TextConfig {
     pub tie_word_embeddings: bool,
     #[serde(default)]
     pub attention_bias: bool,
+    /// EOS token id, used by the n-gram PLE embedding to reset n-gram segments
+    /// and pad the initial context. A single id (the HF config may also give a
+    /// list; `eos_token_id()` takes the first then).
+    #[serde(default)]
+    pub eos_token_id: Option<EosTokenId>,
+}
+
+/// `eos_token_id` as the HF config may serialise it: a single id or a list.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum EosTokenId {
+    One(i64),
+    Many(Vec<i64>),
 }
 
 /// Resolved per-layer attention kind.
@@ -212,6 +225,16 @@ impl Qwen4TextConfig {
     /// PLE embedding dim, defaulting to `hidden_size` when unset.
     pub fn resolved_ple_embed_dim(&self) -> usize {
         self.ple_embed_dim.unwrap_or(self.hidden_size)
+    }
+
+    /// First EOS id (0 when unset — a blind-port fallback; the n-gram segment
+    /// logic only diverges at actual EOS tokens).
+    pub fn eos_id(&self) -> i64 {
+        match &self.eos_token_id {
+            Some(EosTokenId::One(x)) => *x,
+            Some(EosTokenId::Many(v)) => v.first().copied().unwrap_or(0),
+            None => 0,
+        }
     }
 }
 

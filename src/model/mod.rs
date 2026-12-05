@@ -7,3 +7,4 @@ pub mod qwen4_deltanet;
 pub mod qwen4_hyper;
 pub mod qwen4_moe;
 pub mod qwen4_norm;
+pub mod qwen4_ple;
