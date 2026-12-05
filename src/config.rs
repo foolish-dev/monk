@@ -105,6 +105,18 @@ impl Config {
             self.architectures.join(" ").to_lowercase(),
             self.model_type.to_lowercase()
         );
+        // Qwen4-Exp (model_type "qwen4_moe"): a full Rust port of this
+        // experimental architecture lives in `model::qwen4*` (hybrid
+        // DeltaNet/gated attention, 256-expert MoE, hyper-connections, n-gram
+        // PLE), built as shape-verified blind scaffolding. It is NOT part of the
+        // in-process dense abliteration pipeline — the ~57B weights can't be
+        // loaded here — so route it to a distinct, informative error rather than
+        // the generic MoE message. Must run before the "moe" guard below, since
+        // "qwen4_moe" contains "moe".
+        if hay.contains("qwen4") {
+            bail!("Qwen4-Exp detected (architectures={:?}, model_type={:?}); monk ships a Rust port of this architecture (src/model/qwen4*, blind shape-verified scaffolding), but the abliteration pipeline is not wired to it and the ~57B weights cannot be loaded in-process here — validate and run it on a machine that can load the full model.",
+                self.architectures, self.model_type)
+        }
         // Mixture-of-Experts variants (e.g. Qwen3-MoE) share the family name
         // but replace the per-layer MLP with experts + a gate, so the dense
         // decoder would fail later with a cryptic missing-tensor error. Refuse
@@ -182,5 +194,16 @@ mod tests {
     #[test]
     fn rejects_unknown() {
         assert!(cfg(r#""model_type":"mistral""#).arch().is_err());
+    }
+
+    #[test]
+    fn qwen4_gets_a_distinct_message() {
+        // "qwen4_moe" contains "moe"; the qwen4 branch must win and name itself.
+        let e = cfg(r#""model_type":"qwen4_moe""#).arch().unwrap_err();
+        assert!(e.to_string().contains("Qwen4-Exp"), "got: {e}");
+        let e = cfg(r#""architectures":["Qwen4MoeForConditionalGeneration"]"#)
+            .arch()
+            .unwrap_err();
+        assert!(e.to_string().contains("Qwen4-Exp"), "got: {e}");
     }
 }
