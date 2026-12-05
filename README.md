@@ -40,8 +40,8 @@ This is the **distilled core**, not a port of all of heretic:
 
 - **Architecture:** Qwen3 and Llama-family (dense). They share one decoder; the
   only differences are Qwen3's per-head q/k RMSNorm and Llama-3.x's RoPE scaling,
-  both handled. MoE families are rejected with a clear message — except an
-  **experimental Qwen4-Exp port** (unmerged, blind scaffolding; see below).
+  both handled. MoE families are rejected with a clear message — except
+  **experimental Qwen4-Exp support** on the `qwen4` branch (see below).
 - **Method:** directional ablation ("abliteration") via weight orthogonalization,
   with **Projected Abliteration** — the refusal direction is first projected
   orthogonal to the benign direction (heretic's `orthogonalize_direction`), on by
@@ -63,21 +63,30 @@ This is the **distilled core**, not a port of all of heretic:
 > shift, though modest on so small a model. For a strong refuser, use a larger
 > instruct model.
 
-### Experimental: Qwen4-Exp port
+### Experimental: Qwen4-Exp support
 
-The `qwen4` branch carries a full, **blind** Rust port of the experimental
-**Qwen4-Exp** architecture (`model_type: qwen4_moe`, ~57B params): hybrid
-GatedDeltaNet / gated-attention layers, a 256-expert MoE (top-8 routed + a
-shared expert), hyper-connections (the residual stream widened ×`hc_count`), and
-the n-gram per-layer embedding (PLE). It is **shape-verified only** — every
-module has shape/logic tests, the self-contained math (RMSNorm, MoE routing,
-splitmix64 n-gram hashing) is checked against references, and the whole model
-composes end-to-end on a tiny synthetic instance; but the full numerics are
-**unvalidated**: the ~114 GB bf16 weights can't load on a workstation, and the
-abliteration pipeline isn't wired to it yet. `monk` detects such a model and
-says so rather than attempting it. This is scaffolding to validate and finish on
-a machine that can run the model — **not** part of the distilled, validated core
-above.
+The `qwen4` branch adds support for the experimental **Qwen4-Exp** architecture
+(`model_type: qwen4_moe`): hybrid GatedDeltaNet / gated-attention layers, a
+256-expert MoE (top-8 routed + a shared expert), hyper-connections (the residual
+stream widened ×`hc_count`), partial-rotary gated attention, and the n-gram
+per-layer embedding (PLE).
+
+The forward pass is **numerically validated** against HF `Qwen4MoeTextModel`:
+load identical weights into both and every tensor — tiled embedding, all
+DeltaNet/PLE/MoE/hyper-connection/attention layers, the final mixer — matches to
+`<6e-8` (f32 noise). `monk abliterate` runs the full pipeline on a qwen4_moe
+model: because the residual stream is wide (`hc_count·hidden`) rather than a
+single vector, the refusal direction is estimated in hidden-space from each
+layer's attention-block input and orthogonalized out of every hidden-size
+residual-writer (embedding, `o_proj`/`out_proj`, shared + routed expert
+`down_proj`). Verified end-to-end on a tiny transformers-built checkpoint
+(direction estimated, writers orthogonalized, export reloads and forwards finite
+values).
+
+Still **experimental**: the validated numerics so far come from tiny synthetic
+checkpoints — the real multi-ten-billion-parameter weights don't fit on a
+workstation, so run it where they do (large exports are written as sharded
+safetensors). This sits alongside, not inside, the distilled dense core above.
 
 ## Usage
 
