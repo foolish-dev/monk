@@ -75,7 +75,7 @@ fn mean_residuals(
     Ok(sums)
 }
 
-fn norm(v: &[f32]) -> f32 {
+pub(crate) fn norm(v: &[f32]) -> f32 {
     v.iter().map(|x| x * x).sum::<f32>().sqrt()
 }
 
@@ -85,7 +85,7 @@ fn norm(v: &[f32]) -> f32 {
 /// ablated. Mirrors upstream heretic's `orthogonalize_direction`
 /// (https://huggingface.co/blog/grimjim/projected-abliteration). Falls back to
 /// `dir` unchanged if `good` or the orthogonalized result is degenerate (zero).
-fn project_out(dir: &[f32], good: &[f32]) -> Vec<f32> {
+pub(crate) fn project_out(dir: &[f32], good: &[f32]) -> Vec<f32> {
     let gn = norm(good);
     if gn == 0.0 {
         return dir.to_vec();
@@ -116,6 +116,19 @@ pub fn estimate(
     let mut done = 0usize;
     let mean_h = mean_residuals(model, tok, arch, harmful, report, &mut done, total)?;
     let mean_b = mean_residuals(model, tok, arch, harmless, report, &mut done, total)?;
+    choose_layer_and_dir(&mean_h, &mean_b, fixed_layer, orthogonalize)
+}
+
+/// Pick the abliteration layer and unit refusal direction from per-layer mean
+/// residuals (harmful `mean_h`, harmless `mean_b`, each `[n_layers][hidden]`).
+/// Shared by the dense decoder and the Qwen4 pipeline, which differ only in how
+/// they produce those mean residuals.
+pub(crate) fn choose_layer_and_dir(
+    mean_h: &[Vec<f32>],
+    mean_b: &[Vec<f32>],
+    fixed_layer: Option<usize>,
+    orthogonalize: bool,
+) -> Result<(usize, Vec<f32>)> {
     let n_layers = mean_h.len();
 
     // Per-layer difference vectors and their magnitudes.

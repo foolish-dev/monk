@@ -87,6 +87,14 @@ impl DecoderLayer {
 
     /// `hidden`: wide `(B,T,hc*H)`; `input_ids`: `(B,T)` -> wide `(B,T,hc*H)`.
     pub fn forward(&self, hidden: &Tensor, input_ids: &Tensor) -> Result<Tensor> {
+        Ok(self.forward_capture(hidden, input_ids)?.0)
+    }
+
+    /// Like [`forward`](Self::forward) but also returns the attention block's
+    /// 2048-dim mixed input (`(B,T,H)`) — the per-layer residual readout the
+    /// abliteration direction is estimated from (the wide `hc*H` stream is not a
+    /// single residual; the block-input is the consistent hidden-size signal).
+    pub fn forward_capture(&self, hidden: &Tensor, input_ids: &Tensor) -> Result<(Tensor, Tensor)> {
         let (b, t, _) = hidden.dims3()?;
         let h = self.hidden;
 
@@ -112,7 +120,7 @@ impl DecoderLayer {
             .reshape((b, t, h))?;
         hs = self.inject(&hs, &m, &inject2)?;
 
-        Ok(hs)
+        Ok((hs, mixed))
     }
 }
 
@@ -158,6 +166,26 @@ impl Qwen4Model {
         }
         let final_h = self.mixer.forward_mix(&hs)?;
         Ok((tiled, residuals, final_h))
+    }
+
+    /// Per-layer **last-token** residual readout for abliteration: each layer's
+    /// attention-block 2048-dim mixed input, dropped to `(hidden,)` in f32.
+    /// `num_hidden_layers` tensors — the hidden-size signal the refusal
+    /// direction is estimated from (mirrors the dense path's
+    /// `last_token_residuals`, but in hidden- not wide-space).
+    pub fn last_token_readouts(&self, input_ids: &Tensor) -> Result<Vec<Tensor>> {
+        let (_, seq) = input_ids.dims2()?;
+        let emb = self.embed.forward(input_ids)?;
+        let tiled: Vec<&Tensor> = (0..self.hc_count).map(|_| &emb).collect();
+        let mut hs = Tensor::cat(&tiled, D::Minus1)?;
+        let mut out = Vec::with_capacity(self.layers.len());
+        for layer in &self.layers {
+            let (new_hs, mixed) = layer.forward_capture(&hs, input_ids)?;
+            hs = new_hs;
+            let last = mixed.narrow(1, seq - 1, 1)?.squeeze(1)?.squeeze(0)?;
+            out.push(last.to_dtype(candle_core::DType::F32)?);
+        }
+        Ok(out)
     }
 
     /// `input_ids`: `(B,T)` -> (`logits` `(B,T,vocab)`, per-layer wide residual

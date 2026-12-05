@@ -12,7 +12,7 @@ use std::path::Path;
 /// Remove the component along unit direction `r` (length = hidden) from `w`,
 /// along `axis` (0 = rows are the hidden dim, 1 = columns are). Math in f32,
 /// result cast back to `w`'s original dtype.
-fn ablate_axis(w: &Tensor, r: &Tensor, axis: usize) -> Result<Tensor> {
+pub(crate) fn ablate_axis(w: &Tensor, r: &Tensor, axis: usize) -> Result<Tensor> {
     let orig = w.dtype();
     let w32 = w.to_dtype(candle_core::DType::F32)?;
     let hidden = r.dim(0)?;

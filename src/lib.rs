@@ -14,6 +14,7 @@ pub mod generate;
 pub mod hub;
 pub mod model;
 pub mod prompts;
+pub mod qwen4_pipeline;
 pub mod report;
 pub mod tui;
 
@@ -128,6 +129,12 @@ struct Loaded {
 fn load(source: &str, dtype: DType, report: &dyn Fn(Event)) -> Result<Loaded> {
     log(report, format!("resolving {source}"));
     let files = hub::resolve(source, report)?;
+    load_from_files(files, dtype, report)
+}
+
+/// Build the dense model from already-resolved files, so a caller can peek the
+/// config and dispatch to the Qwen4 pipeline without resolving twice.
+fn load_from_files(files: hub::ModelFiles, dtype: DType, report: &dyn Fn(Event)) -> Result<Loaded> {
     let cfg = Config::load(&files.config)?;
     let arch = cfg.arch()?;
     log(
@@ -159,7 +166,7 @@ fn load(source: &str, dtype: DType, report: &dyn Fn(Event)) -> Result<Loaded> {
     })
 }
 
-fn read_prompts(
+pub(crate) fn read_prompts(
     file: &Option<PathBuf>,
     builtin: &[&str],
     cap: Option<usize>,
@@ -182,6 +189,12 @@ fn read_prompts(
 
 /// The full abliteration pipeline, reporting progress through `report`.
 pub fn abliterate(p: &AbliterateParams, report: &dyn Fn(Event)) -> Result<ablate::Report> {
+    log(report, format!("resolving {}", p.model));
+    let files = hub::resolve(&p.model, report)?;
+    // Qwen4-Exp has its own config/model/readouts/residual-writers.
+    if qwen4_pipeline::is_qwen4(&files.config)? {
+        return qwen4_pipeline::abliterate_qwen4(files, p, report);
+    }
     let Loaded {
         cfg,
         arch,
@@ -191,7 +204,7 @@ pub fn abliterate(p: &AbliterateParams, report: &dyn Fn(Event)) -> Result<ablate
         config_path,
         tokenizer_path,
         aux,
-    } = load(&p.model, p.dtype, report)?;
+    } = load_from_files(files, p.dtype, report)?;
 
     let harmful = read_prompts(&p.harmful, prompts::HARMFUL, p.max_prompts)?;
     let harmless = read_prompts(&p.harmless, prompts::HARMLESS, p.max_prompts)?;
