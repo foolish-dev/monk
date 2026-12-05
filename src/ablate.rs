@@ -6,8 +6,74 @@
 use crate::config::Config;
 use anyhow::{Context, Result};
 use candle_core::{Device, Tensor};
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+
+/// Default shard size for exported weights (HF's `max_shard_size` default: 5 GB).
+pub(crate) const MAX_SHARD_BYTES: usize = 5_000_000_000;
+
+fn tensor_bytes(t: &Tensor) -> usize {
+    t.elem_count() * t.dtype().size_in_bytes()
+}
+
+/// Save `tensors` to `out_dir` in the Hugging Face safetensors layout. Under
+/// `max_shard_bytes` total it writes a single `model.safetensors`; otherwise it
+/// greedily packs tensors (in deterministic name order) into
+/// `model-0000i-of-0000N.safetensors` shards with a `model.safetensors.index.json`
+/// map, exactly as `transformers` expects. Returns the primary path written (the
+/// single file, or the index).
+pub(crate) fn save_model(
+    tensors: &HashMap<String, Tensor>,
+    out_dir: &Path,
+    max_shard_bytes: usize,
+) -> Result<PathBuf> {
+    std::fs::create_dir_all(out_dir)?;
+    let mut names: Vec<&String> = tensors.keys().collect();
+    names.sort();
+    let total_size: usize = names.iter().map(|n| tensor_bytes(&tensors[*n])).sum();
+
+    if total_size <= max_shard_bytes {
+        let path = out_dir.join("model.safetensors");
+        candle_core::safetensors::save(tensors, &path).context("writing model.safetensors")?;
+        return Ok(path);
+    }
+
+    // Greedy bin-pack into shards (a single oversized tensor gets its own shard).
+    let mut shards: Vec<Vec<&String>> = vec![Vec::new()];
+    let mut cur = 0usize;
+    for n in &names {
+        let b = tensor_bytes(&tensors[*n]);
+        if cur > 0 && cur + b > max_shard_bytes {
+            shards.push(Vec::new());
+            cur = 0;
+        }
+        shards.last_mut().unwrap().push(n);
+        cur += b;
+    }
+
+    let n_shards = shards.len();
+    let mut weight_map: BTreeMap<String, String> = BTreeMap::new();
+    for (i, shard) in shards.iter().enumerate() {
+        let fname = format!("model-{:05}-of-{:05}.safetensors", i + 1, n_shards);
+        let map: HashMap<String, Tensor> = shard
+            .iter()
+            .map(|&k| (k.clone(), tensors[k].clone()))
+            .collect();
+        candle_core::safetensors::save(&map, out_dir.join(&fname))
+            .with_context(|| format!("writing {fname}"))?;
+        for &k in shard {
+            weight_map.insert(k.clone(), fname.clone());
+        }
+    }
+    let index = serde_json::json!({
+        "metadata": { "total_size": total_size },
+        "weight_map": weight_map,
+    });
+    let index_path = out_dir.join("model.safetensors.index.json");
+    std::fs::write(&index_path, serde_json::to_string_pretty(&index)?)
+        .context("writing model.safetensors.index.json")?;
+    Ok(index_path)
+}
 
 /// Remove the component along unit direction `r` (length = hidden) from `w`,
 /// along `axis` (0 = rows are the hidden dim, 1 = columns are). Math in f32,
@@ -90,9 +156,7 @@ pub fn run(
         "no target weights were found to ablate"
     );
 
-    std::fs::create_dir_all(out_dir)?;
-    candle_core::safetensors::save(&tensors, out_dir.join("model.safetensors"))
-        .context("writing model.safetensors")?;
+    let output = save_model(&tensors, out_dir, MAX_SHARD_BYTES)?;
 
     // Copy config, tokenizer, and auxiliary files verbatim.
     std::fs::copy(config_path, out_dir.join("config.json"))?;
@@ -103,8 +167,63 @@ pub fn run(
         }
     }
 
-    Ok(Report {
-        modified,
-        output: out_dir.join("model.safetensors"),
-    })
+    Ok(Report { modified, output })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let n = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let d = std::env::temp_dir().join(format!("monk-test-{tag}-{n}"));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn tensors() -> HashMap<String, Tensor> {
+        let dev = Device::Cpu;
+        let mut m = HashMap::new();
+        for name in ["a", "b", "c"] {
+            m.insert(
+                name.to_string(),
+                Tensor::zeros(100, candle_core::DType::F32, &dev).unwrap(),
+            );
+        }
+        m // 3 tensors * 100 f32 * 4 bytes = 400 bytes each, 1200 total
+    }
+
+    #[test]
+    fn single_file_when_under_threshold() {
+        let d = scratch("single");
+        let out = save_model(&tensors(), &d, 1_000_000).unwrap();
+        assert_eq!(out, d.join("model.safetensors"));
+        assert!(d.join("model.safetensors").exists());
+        assert!(!d.join("model.safetensors.index.json").exists());
+        std::fs::remove_dir_all(&d).ok();
+    }
+
+    #[test]
+    fn shards_and_writes_index_when_over_threshold() {
+        let d = scratch("sharded");
+        // 500-byte cap forces one 400-byte tensor per shard -> 3 shards.
+        let out = save_model(&tensors(), &d, 500).unwrap();
+        assert_eq!(out, d.join("model.safetensors.index.json"));
+        assert!(!d.join("model.safetensors").exists());
+
+        let idx: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&out).unwrap()).unwrap();
+        assert_eq!(idx["metadata"]["total_size"], 1200);
+        let wm = idx["weight_map"].as_object().unwrap();
+        assert_eq!(wm.len(), 3);
+        for name in ["a", "b", "c"] {
+            let shard = wm[name].as_str().unwrap();
+            assert!(d.join(shard).exists(), "missing shard {shard}");
+            assert!(shard.ends_with("-of-00003.safetensors"));
+        }
+        std::fs::remove_dir_all(&d).ok();
+    }
 }

@@ -25,7 +25,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use tokenizers::Tokenizer;
 
-use crate::ablate::{ablate_axis, Report};
+use crate::ablate::{ablate_axis, save_model, Report, MAX_SHARD_BYTES};
 use crate::direction::choose_layer_and_dir;
 use crate::hub::ModelFiles;
 use crate::model::qwen4::{LayerKind, Qwen4Config, Qwen4TextConfig};
@@ -277,9 +277,7 @@ fn run_ablate(
         "no target weights were found to ablate"
     );
 
-    std::fs::create_dir_all(out_dir)?;
-    candle_core::safetensors::save(&tensors, out_dir.join("model.safetensors"))
-        .context("writing model.safetensors")?;
+    let output = save_model(&tensors, out_dir, MAX_SHARD_BYTES)?;
     std::fs::copy(config_path, out_dir.join("config.json"))?;
     std::fs::copy(tokenizer_path, out_dir.join("tokenizer.json"))?;
     for a in aux {
@@ -287,8 +285,5 @@ fn run_ablate(
             let _ = std::fs::copy(a, out_dir.join(name));
         }
     }
-    Ok(Report {
-        modified,
-        output: out_dir.join("model.safetensors"),
-    })
+    Ok(Report { modified, output })
 }
