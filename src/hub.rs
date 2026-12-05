@@ -5,6 +5,7 @@
 
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub struct ModelFiles {
     pub config: PathBuf,
@@ -89,7 +90,17 @@ fn fetch(repo_id: &str, dir: &Path, file: &str) -> Result<Option<PathBuf>> {
         return Ok(Some(dest));
     }
     let url = format!("https://huggingface.co/{repo_id}/resolve/main/{file}");
-    match ureq::get(&url).call() {
+    // Connect timeout only — not an overall timeout, which would abort large
+    // weight downloads.
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(20))
+        .build();
+    let mut req = agent.get(&url);
+    // Authenticate for gated/private repos if a token is in the environment.
+    if let Some(token) = hf_token() {
+        req = req.set("Authorization", &format!("Bearer {token}"));
+    }
+    match req.call() {
         Ok(resp) => {
             let tmp = dest.with_extension("part");
             let mut reader = resp.into_reader();
@@ -100,13 +111,24 @@ fn fetch(repo_id: &str, dir: &Path, file: &str) -> Result<Option<PathBuf>> {
             Ok(Some(dest))
         }
         Err(ureq::Error::Status(404, _)) => Ok(None),
+        Err(ureq::Error::Status(401 | 403, _)) => Err(anyhow::anyhow!(
+            "fetching {file}: access denied (401/403). {repo_id} is likely gated or private — \
+             set HF_TOKEN (or HUGGING_FACE_HUB_TOKEN) to a token with access."
+        )),
         Err(e) => Err(anyhow::anyhow!("fetching {file}: {e}")),
     }
 }
 
+/// Hugging Face access token from the usual environment variables.
+fn hf_token() -> Option<String> {
+    std::env::var("HF_TOKEN")
+        .or_else(|_| std::env::var("HUGGING_FACE_HUB_TOKEN"))
+        .ok()
+        .filter(|t| !t.trim().is_empty())
+}
+
 fn require(repo_id: &str, dir: &Path, file: &str) -> Result<PathBuf> {
-    fetch(repo_id, dir, file)?
-        .with_context(|| format!("{file} not found in {repo_id}"))
+    fetch(repo_id, dir, file)?.with_context(|| format!("{file} not found in {repo_id}"))
 }
 
 fn resolve_hub(repo_id: &str, report: &dyn Fn(crate::report::Event)) -> Result<ModelFiles> {
@@ -125,7 +147,11 @@ fn resolve_hub(repo_id: &str, report: &dyn Fn(crate::report::Event)) -> Result<M
             let index: serde_json::Value = serde_json::from_str(&text)?;
             let mut shards: Vec<String> = index["weight_map"]
                 .as_object()
-                .map(|m| m.values().filter_map(|v| v.as_str().map(String::from)).collect())
+                .map(|m| {
+                    m.values()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect()
+                })
                 .unwrap_or_default();
             shards.sort();
             shards.dedup();

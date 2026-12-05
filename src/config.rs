@@ -91,9 +91,10 @@ impl Config {
             Some(serde_json::Value::Number(n)) => {
                 n.as_u64().map(|x| vec![x as u32]).unwrap_or_default()
             }
-            Some(serde_json::Value::Array(a)) => {
-                a.iter().filter_map(|v| v.as_u64().map(|x| x as u32)).collect()
-            }
+            Some(serde_json::Value::Array(a)) => a
+                .iter()
+                .filter_map(|v| v.as_u64().map(|x| x as u32))
+                .collect(),
             _ => Vec::new(),
         }
     }

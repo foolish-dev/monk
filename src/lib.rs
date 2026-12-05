@@ -28,7 +28,10 @@ use std::path::PathBuf;
 use tokenizers::Tokenizer;
 
 #[derive(Parser, Debug)]
-#[command(name = "monk", about = "Distilled Rust abliteration for Qwen3/Llama models")]
+#[command(
+    name = "monk",
+    about = "Distilled Rust abliteration for Qwen3/Llama models"
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -144,7 +147,11 @@ fn load(source: &str, report: &dyn Fn(Event)) -> Result<Loaded> {
     })
 }
 
-fn read_prompts(file: &Option<PathBuf>, builtin: &[&str], cap: Option<usize>) -> Result<Vec<String>> {
+fn read_prompts(
+    file: &Option<PathBuf>,
+    builtin: &[&str],
+    cap: Option<usize>,
+) -> Result<Vec<String>> {
     let mut v: Vec<String> = match file {
         Some(p) => std::fs::read_to_string(p)
             .with_context(|| format!("reading {}", p.display()))?
@@ -184,9 +191,15 @@ pub fn abliterate(p: &AbliterateParams, report: &dyn Fn(Event)) -> Result<ablate
         p.layer,
         report,
     )?;
-    log(report, format!("refusal direction taken from layer {layer}"));
+    log(
+        report,
+        format!("refusal direction taken from layer {layer}"),
+    );
 
-    log(report, format!("ablating and exporting to {}", p.output.display()));
+    log(
+        report,
+        format!("ablating and exporting to {}", p.output.display()),
+    );
     let out = ablate::run(
         &l.weights,
         &dir,

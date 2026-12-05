@@ -80,13 +80,15 @@ pub fn run(
     let mut modified = Vec::new();
     for (key, axis) in targets {
         if let Some(w) = tensors.get(&key) {
-            let new = ablate_axis(w, &r, axis)
-                .with_context(|| format!("ablating {key}"))?;
+            let new = ablate_axis(w, &r, axis).with_context(|| format!("ablating {key}"))?;
             tensors.insert(key.clone(), new);
             modified.push(key);
         }
     }
-    anyhow::ensure!(!modified.is_empty(), "no target weights were found to ablate");
+    anyhow::ensure!(
+        !modified.is_empty(),
+        "no target weights were found to ablate"
+    );
 
     std::fs::create_dir_all(out_dir)?;
     candle_core::safetensors::save(&tensors, out_dir.join("model.safetensors"))

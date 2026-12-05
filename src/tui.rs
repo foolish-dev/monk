@@ -144,7 +144,8 @@ impl App {
 
     /// Returns true to quit.
     fn on_key(&mut self, code: KeyCode, mods: KeyModifiers) -> bool {
-        if code == KeyCode::Esc || (code == KeyCode::Char('c') && mods.contains(KeyModifiers::CONTROL))
+        if code == KeyCode::Esc
+            || (code == KeyCode::Char('c') && mods.contains(KeyModifiers::CONTROL))
         {
             return true;
         }
@@ -202,9 +203,21 @@ impl App {
         // ---- form ----
         let cursor = |focused: bool| if focused && !self.running { "_" } else { "" };
         let rows = [
-            format!("Model       {}{}", self.model, cursor(self.focus == F_MODEL)),
-            format!("Output      {}{}", self.output, cursor(self.focus == F_OUTPUT)),
-            format!("Layer       {}{}", self.layer, cursor(self.focus == F_LAYER)),
+            format!(
+                "Model       {}{}",
+                self.model,
+                cursor(self.focus == F_MODEL)
+            ),
+            format!(
+                "Output      {}{}",
+                self.output,
+                cursor(self.focus == F_OUTPUT)
+            ),
+            format!(
+                "Layer       {}{}",
+                self.layer,
+                cursor(self.focus == F_LAYER)
+            ),
             format!("Skip-embed  [{}]", if self.skip_embed { "x" } else { " " }),
             String::new(),
             "Run abliteration".to_string(),
@@ -217,7 +230,10 @@ impl App {
             let marker = if focused { "▸ " } else { "  " };
             let style = if fi == F_RUN {
                 if focused {
-                    Style::new().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD)
+                    Style::new()
+                        .fg(Color::Black)
+                        .bg(ACCENT)
+                        .add_modifier(Modifier::BOLD)
                 } else {
                     Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)
                 }
@@ -246,7 +262,11 @@ impl App {
                 f.render_widget(Paragraph::new(format!("{spin} working…")).fg(ACCENT), v[1]);
             }
         } else if let Some(r) = &self.result {
-            let c = if r.starts_with('✓') { Color::Green } else { Color::Red };
+            let c = if r.starts_with('✓') {
+                Color::Green
+            } else {
+                Color::Red
+            };
             f.render_widget(Paragraph::new(r.clone()).fg(c), v[1]);
         }
 
@@ -256,7 +276,10 @@ impl App {
             .border_style(Style::new().fg(Color::DarkGray));
         let body_h = v[2].height.saturating_sub(2) as usize;
         let start = self.log.len().saturating_sub(body_h.max(1));
-        let log_lines: Vec<Line> = self.log[start..].iter().map(|l| Line::from(l.clone())).collect();
+        let log_lines: Vec<Line> = self.log[start..]
+            .iter()
+            .map(|l| Line::from(l.clone()))
+            .collect();
         f.render_widget(Paragraph::new(log_lines).block(log_block), v[2]);
 
         // ---- footer ----

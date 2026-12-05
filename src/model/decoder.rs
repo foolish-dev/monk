@@ -79,7 +79,12 @@ struct Rotary {
 }
 
 impl Rotary {
-    fn new(dtype: DType, inv_freq: &[f32], max_seq: usize, dev: &Device) -> candle_core::Result<Self> {
+    fn new(
+        dtype: DType,
+        inv_freq: &[f32],
+        max_seq: usize,
+        dev: &Device,
+    ) -> candle_core::Result<Self> {
         let inv_len = inv_freq.len();
         let inv_freq = Tensor::from_vec(inv_freq.to_vec(), (1, inv_len), dev)?;
         let t = Tensor::arange(0u32, max_seq as u32, dev)?
@@ -186,15 +191,17 @@ impl Attention {
 
         // Per-head RMSNorm on q and k (Qwen3 only).
         let q = match &self.q_norm {
-            Some(n) => n
-                .forward(&q.flatten(0, 2)?)?
-                .reshape((b, self.num_heads, l, self.head_dim))?,
+            Some(n) => {
+                n.forward(&q.flatten(0, 2)?)?
+                    .reshape((b, self.num_heads, l, self.head_dim))?
+            }
             None => q,
         };
         let k = match &self.k_norm {
-            Some(n) => n
-                .forward(&k.flatten(0, 2)?)?
-                .reshape((b, self.num_kv_heads, l, self.head_dim))?,
+            Some(n) => {
+                n.forward(&k.flatten(0, 2)?)?
+                    .reshape((b, self.num_kv_heads, l, self.head_dim))?
+            }
             None => k,
         };
 

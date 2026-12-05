@@ -122,7 +122,9 @@ pub fn estimate(
 
     let n = norm(&diffs[chosen]);
     if n == 0.0 {
-        bail!("refusal direction is zero at layer {chosen} — the prompt sets produced no separation");
+        bail!(
+            "refusal direction is zero at layer {chosen} — the prompt sets produced no separation"
+        );
     }
     let dir: Vec<f32> = diffs[chosen].iter().map(|x| x / n).collect();
     Ok((chosen, dir))
