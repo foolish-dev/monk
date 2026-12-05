@@ -94,6 +94,7 @@ impl App {
             harmless: None,
             max_prompts: None,
             dtype: candle_core::DType::BF16,
+            orthogonalize: true,
         };
 
         let (tx, rx) = mpsc::channel();

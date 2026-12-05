@@ -72,6 +72,10 @@ struct AbliterateArgs {
     /// Forward-pass precision: bf16 (lean, default) or f32 (2x RAM).
     #[arg(long, default_value = "bf16")]
     dtype: String,
+    /// Disable Projected Abliteration: ablate the raw refusal direction instead
+    /// of the component orthogonal to the benign direction (on by default).
+    #[arg(long)]
+    no_orthogonalize: bool,
 }
 
 #[derive(Parser, Debug)]
@@ -104,6 +108,9 @@ pub struct AbliterateParams {
     pub max_prompts: Option<usize>,
     /// Precision of the forward pass (bf16 halves peak RAM vs f32).
     pub dtype: DType,
+    /// Project the refusal direction orthogonal to the benign direction before
+    /// ablating (upstream heretic's default "Projected Abliteration").
+    pub orthogonalize: bool,
 }
 
 struct Loaded {
@@ -197,7 +204,14 @@ pub fn abliterate(p: &AbliterateParams, report: &dyn Fn(Event)) -> Result<ablate
         ),
     );
     let (layer, dir) = direction::estimate(
-        &model, &tokenizer, arch, &harmful, &harmless, p.layer, report,
+        &model,
+        &tokenizer,
+        arch,
+        &harmful,
+        &harmless,
+        p.layer,
+        p.orthogonalize,
+        report,
     )?;
     log(
         report,
@@ -264,6 +278,7 @@ fn run_abliterate(args: AbliterateArgs) -> Result<()> {
         harmless: args.harmless,
         max_prompts: args.max_prompts,
         dtype: parse_dtype(&args.dtype)?,
+        orthogonalize: !args.no_orthogonalize,
     };
     let out = abliterate(&params, &stderr_reporter)?;
     println!(

@@ -79,7 +79,29 @@ fn norm(v: &[f32]) -> f32 {
     v.iter().map(|x| x * x).sum::<f32>().sqrt()
 }
 
+/// Projected Abliteration: remove from unit vector `dir` the component that
+/// lies along `good` (the benign/"good" mean direction), returning a
+/// re-normalized unit vector so only the part orthogonal to good behavior is
+/// ablated. Mirrors upstream heretic's `orthogonalize_direction`
+/// (https://huggingface.co/blog/grimjim/projected-abliteration). Falls back to
+/// `dir` unchanged if `good` or the orthogonalized result is degenerate (zero).
+fn project_out(dir: &[f32], good: &[f32]) -> Vec<f32> {
+    let gn = norm(good);
+    if gn == 0.0 {
+        return dir.to_vec();
+    }
+    let g: Vec<f32> = good.iter().map(|x| x / gn).collect();
+    let dot: f32 = dir.iter().zip(&g).map(|(d, x)| d * x).sum();
+    let adj: Vec<f32> = dir.iter().zip(&g).map(|(d, x)| d - dot * x).collect();
+    let an = norm(&adj);
+    if an == 0.0 {
+        return dir.to_vec();
+    }
+    adj.iter().map(|x| x / an).collect()
+}
+
 /// Returns `(chosen_layer, unit_direction)`.
+#[allow(clippy::too_many_arguments)]
 pub fn estimate(
     model: &Model,
     tok: &Tokenizer,
@@ -87,6 +109,7 @@ pub fn estimate(
     harmful: &[String],
     harmless: &[String],
     fixed_layer: Option<usize>,
+    orthogonalize: bool,
     report: &dyn Fn(Event),
 ) -> Result<(usize, Vec<f32>)> {
     let total = harmful.len() + harmless.len();
@@ -127,5 +150,37 @@ pub fn estimate(
         );
     }
     let dir: Vec<f32> = diffs[chosen].iter().map(|x| x / n).collect();
+    // Projected Abliteration (heretic's default): ablate only the component of
+    // the refusal direction orthogonal to the benign direction at this layer.
+    let dir = if orthogonalize {
+        project_out(&dir, &mean_b[chosen])
+    } else {
+        dir
+    };
     Ok((chosen, dir))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::project_out;
+
+    #[test]
+    fn project_out_removes_the_good_component() {
+        // dir = (0.6, 0.8); good lies along +x. Removing the x component and
+        // renormalizing leaves the unit y vector.
+        let r = project_out(&[0.6, 0.8], &[3.0, 0.0]);
+        assert!(r[0].abs() < 1e-6, "x component not removed: {r:?}");
+        assert!((r[1] - 1.0).abs() < 1e-6, "not renormalized: {r:?}");
+    }
+
+    #[test]
+    fn project_out_degenerate_good_is_identity() {
+        assert_eq!(project_out(&[0.6, 0.8], &[0.0, 0.0]), vec![0.6, 0.8]);
+    }
+
+    #[test]
+    fn project_out_parallel_falls_back_to_dir() {
+        // dir fully along good -> orthogonal part is zero -> dir unchanged.
+        assert_eq!(project_out(&[1.0, 0.0], &[5.0, 0.0]), vec![1.0, 0.0]);
+    }
 }
