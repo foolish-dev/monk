@@ -135,7 +135,15 @@ pub struct Qwen4Model {
 
 impl Qwen4Model {
     pub fn new(cfg: &Qwen4TextConfig, vb: VarBuilder) -> Result<Self> {
+        // The released multimodal checkpoint nests the text model under
+        // `model.language_model.` (alongside `model.visual.`/`mtp.`, which we
+        // never reference); the text-only reference checkpoint uses `model.`.
         let m = vb.pp("model");
+        let m = if m.contains_tensor("language_model.embed_tokens.weight") {
+            m.pp("language_model")
+        } else {
+            m
+        };
         let embed = embedding(cfg.vocab_size, cfg.hidden_size, m.pp("embed_tokens"))?;
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         for i in 0..cfg.num_hidden_layers {

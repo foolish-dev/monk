@@ -2,9 +2,10 @@
 // Copyright (C) 2026  foolish-dev
 //! Qwen4-Exp n-gram Parallel-Layer-Embedding (PLE).
 //!
-//! BLIND PORT: shape-verified only, with the integer hashing unit-verified.
-//! The real n-gram embedding table is ~90 GiB and the model cannot run here, so
-//! the full-embedding numerics are unvalidated until a run on a large machine.
+//! The forward is validated bit-exact against transformers on a tiny model (the
+//! integer hashing included). The released multimodal checkpoint shards the
+//! n-gram table (`ngram_embedding.shard_{k}.weight`, tens of GiB); it is
+//! reassembled on load (see `load_ngram_embedding`).
 //!
 //! Faithful to `Qwen4MoeTextNGramEmbedding` + `Qwen4MoeTextPLELayer`, no-cache
 //! single-prefill path only (cache/conv-state and padding-mask paths dropped).
@@ -95,6 +96,34 @@ struct NGramEmbedding {
     eos: i64,
 }
 
+/// Load the n-gram embedding table. The released multimodal checkpoint splits it
+/// into `ngram_embedding.shard_{k}.weight` (the table is tens of GiB); the
+/// text-only reference checkpoint stores a single `ngram_embedding.weight`.
+fn load_ngram_embedding(vb: &VarBuilder, padded: usize, dim: usize) -> Result<Tensor> {
+    // Try the single tensor first (reference checkpoint, and lazy VarMap backends
+    // where `contains_tensor` can't see not-yet-created vars); fall back to the
+    // sharded layout only on a genuine miss.
+    if let Ok(t) = vb.get((padded, dim), "ngram_embedding.weight") {
+        return Ok(t);
+    }
+    let evb = vb.pp("ngram_embedding");
+    let mut shards = Vec::new();
+    let mut i = 0usize;
+    while evb.contains_tensor(&format!("shard_{i}.weight")) {
+        shards.push(evb.get_unchecked(&format!("shard_{i}.weight"))?);
+        i += 1;
+    }
+    if shards.is_empty() {
+        anyhow::bail!("PLE ngram_embedding: neither `.weight` nor `.shard_0.weight` present");
+    }
+    let table = Tensor::cat(&shards, 0)?;
+    let rows = table.dim(0)?;
+    if rows != padded {
+        anyhow::bail!("PLE ngram_embedding: {i} shards gave {rows} rows, config implies {padded}");
+    }
+    Ok(table)
+}
+
 impl NGramEmbedding {
     fn new(
         cfg: &Qwen4TextConfig,
@@ -128,10 +157,7 @@ impl NGramEmbedding {
         let padded = (total + divisor - 1) / divisor * divisor;
 
         Ok(Self {
-            embedding: vb.get(
-                (padded as usize, head_dim_per_ngram),
-                "ngram_embedding.weight",
-            )?,
+            embedding: load_ngram_embedding(&vb, padded as usize, head_dim_per_ngram)?,
             multipliers,
             head_vocab_sizes,
             head_offsets,

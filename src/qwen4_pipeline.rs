@@ -235,22 +235,30 @@ fn run_ablate(
 
     let mut modified = Vec::new();
 
+    // The released checkpoint nests residual-writers under
+    // `model.language_model.`; the text-only reference checkpoint under `model.`.
+    let lm = if tensors.contains_key("model.language_model.embed_tokens.weight") {
+        "model.language_model"
+    } else {
+        "model"
+    };
+
     // 2-D residual-writers: (key, axis along which `hidden` lives).
     let mut targets: Vec<(String, usize)> = Vec::new();
     if !skip_embed {
-        targets.push(("model.embed_tokens.weight".to_string(), 1));
+        targets.push((format!("{lm}.embed_tokens.weight"), 1));
     }
     for i in 0..cfg.num_hidden_layers {
         match cfg.layer_kind(i) {
             LayerKind::Indexed => {
-                targets.push((format!("model.layers.{i}.self_attn.o_proj.weight"), 0))
+                targets.push((format!("{lm}.layers.{i}.self_attn.o_proj.weight"), 0))
             }
             LayerKind::Linear => {
-                targets.push((format!("model.layers.{i}.linear_attn.out_proj.weight"), 0))
+                targets.push((format!("{lm}.layers.{i}.linear_attn.out_proj.weight"), 0))
             }
         }
         targets.push((
-            format!("model.layers.{i}.mlp.shared_expert.down_proj.weight"),
+            format!("{lm}.layers.{i}.mlp.shared_expert.down_proj.weight"),
             0,
         ));
     }
@@ -264,7 +272,7 @@ fn run_ablate(
 
     // Fused 3-D experts down_proj (one per layer).
     for i in 0..cfg.num_hidden_layers {
-        let key = format!("model.layers.{i}.mlp.experts.down_proj");
+        let key = format!("{lm}.layers.{i}.mlp.experts.down_proj");
         if let Some(w) = tensors.get(&key) {
             let new = ablate_experts_down(w, &r).with_context(|| format!("ablating {key}"))?;
             tensors.insert(key.clone(), new);
