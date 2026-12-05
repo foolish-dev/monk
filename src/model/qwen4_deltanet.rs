@@ -139,7 +139,11 @@ impl GatedDeltaNet {
         let a = self.in_proj_a.forward(x)?.broadcast_add(&self.dt_bias)?;
         let g = softplus(&a)?.broadcast_mul(&self.a_log.exp()?.neg()?)?; // (B, T, num_v)
 
-        let core = self.recurrent_delta_rule(&q, &k, &v, &g, &beta)?; // (B, T, num_v, head_v)
+        // The recurrence runs in f32 for stability; bring it back to the model
+        // dtype so the gated norm + out_proj see matching dtypes (bf16 runs).
+        let core = self
+            .recurrent_delta_rule(&q, &k, &v, &g, &beta)?
+            .to_dtype(x.dtype())?; // (B, T, num_v, head_v)
 
         // Gated RMSNorm over head_v_dim, then out_proj.
         let core = core.reshape((b * t * self.num_v_heads, self.head_v_dim))?;
