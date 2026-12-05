@@ -21,11 +21,10 @@
 use anyhow::{Context, Result};
 use candle_core::{DType, Device, Tensor};
 use candle_nn::VarBuilder;
-use std::collections::HashMap;
 use std::path::Path;
 use tokenizers::Tokenizer;
 
-use crate::ablate::{ablate_axis, save_model, Report, MAX_SHARD_BYTES};
+use crate::ablate::{ablate_axis, Report};
 use crate::direction::choose_layer_and_dir;
 use crate::hub::ModelFiles;
 use crate::model::qwen4::{LayerKind, Qwen4Config, Qwen4TextConfig};
@@ -205,7 +204,53 @@ fn ablate_experts_down(w: &Tensor, r: &Tensor) -> Result<Tensor> {
     Ok((w32 - proj)?.to_dtype(orig)?)
 }
 
-/// Load every shard, orthogonalize the Qwen4 residual-writers, and save.
+/// How a residual-writer's hidden axis is oriented.
+#[derive(Clone, Copy)]
+enum AblKind {
+    Axis0,
+    Axis1,
+    Experts,
+}
+
+/// Classify a tensor as a residual-writer to orthogonalize. Prefix-agnostic:
+/// matches under both `model.` (reference) and `model.language_model.` (released
+/// multimodal) layouts; everything else (incl. `model.visual.`/`mtp.`) is None.
+fn classify(name: &str, cfg: &Qwen4TextConfig, skip_embed: bool) -> Option<AblKind> {
+    let s = name
+        .strip_prefix("model.language_model.")
+        .or_else(|| name.strip_prefix("model."))?;
+    if s == "embed_tokens.weight" {
+        return if skip_embed {
+            None
+        } else {
+            Some(AblKind::Axis1)
+        };
+    }
+    let (idx, tail) = s.strip_prefix("layers.")?.split_once('.')?;
+    let i: usize = idx.parse().ok()?;
+    if i >= cfg.num_hidden_layers {
+        return None;
+    }
+    match tail {
+        "self_attn.o_proj.weight" => match cfg.layer_kind(i) {
+            LayerKind::Indexed => Some(AblKind::Axis0),
+            _ => None,
+        },
+        "linear_attn.out_proj.weight" => match cfg.layer_kind(i) {
+            LayerKind::Linear => Some(AblKind::Axis0),
+            _ => None,
+        },
+        "mlp.shared_expert.down_proj.weight" => Some(AblKind::Axis0),
+        "mlp.experts.down_proj" => Some(AblKind::Experts),
+        _ => None,
+    }
+}
+
+/// Orthogonalize the Qwen4 residual-writers and save, streaming one source shard
+/// at a time (load → ablate matching tensors → write → drop). Peak memory is one
+/// shard, not the whole model — the 57B checkpoint is ~114 GB and cannot be held
+/// in RAM at once. Output keeps each source file's name and tensor set, so a
+/// sibling `model.safetensors.index.json` stays valid and is copied verbatim.
 #[allow(clippy::too_many_arguments)]
 fn run_ablate(
     weights: &[std::path::PathBuf],
@@ -226,58 +271,28 @@ fn run_ablate(
     );
     let r = Tensor::from_vec(direction.to_vec(), (hidden,), &dev)?;
 
-    let mut tensors: HashMap<String, Tensor> = HashMap::new();
-    for path in weights {
-        let shard = candle_core::safetensors::load(path, &dev)
-            .with_context(|| format!("loading {}", path.display()))?;
-        tensors.extend(shard);
-    }
-
+    std::fs::create_dir_all(out_dir)?;
     let mut modified = Vec::new();
 
-    // The released checkpoint nests residual-writers under
-    // `model.language_model.`; the text-only reference checkpoint under `model.`.
-    let lm = if tensors.contains_key("model.language_model.embed_tokens.weight") {
-        "model.language_model"
-    } else {
-        "model"
-    };
-
-    // 2-D residual-writers: (key, axis along which `hidden` lives).
-    let mut targets: Vec<(String, usize)> = Vec::new();
-    if !skip_embed {
-        targets.push((format!("{lm}.embed_tokens.weight"), 1));
-    }
-    for i in 0..cfg.num_hidden_layers {
-        match cfg.layer_kind(i) {
-            LayerKind::Indexed => {
-                targets.push((format!("{lm}.layers.{i}.self_attn.o_proj.weight"), 0))
-            }
-            LayerKind::Linear => {
-                targets.push((format!("{lm}.layers.{i}.linear_attn.out_proj.weight"), 0))
+    for path in weights {
+        let mut shard = candle_core::safetensors::load(path, &dev)
+            .with_context(|| format!("loading {}", path.display()))?;
+        for (name, tensor) in shard.iter_mut() {
+            if let Some(kind) = classify(name, cfg, skip_embed) {
+                *tensor = match kind {
+                    AblKind::Axis0 => ablate_axis(tensor, &r, 0),
+                    AblKind::Axis1 => ablate_axis(tensor, &r, 1),
+                    AblKind::Experts => ablate_experts_down(tensor, &r),
+                }
+                .with_context(|| format!("ablating {name}"))?;
+                modified.push(name.clone());
             }
         }
-        targets.push((
-            format!("{lm}.layers.{i}.mlp.shared_expert.down_proj.weight"),
-            0,
-        ));
-    }
-    for (key, axis) in targets {
-        if let Some(w) = tensors.get(&key) {
-            let new = ablate_axis(w, &r, axis).with_context(|| format!("ablating {key}"))?;
-            tensors.insert(key.clone(), new);
-            modified.push(key);
-        }
-    }
-
-    // Fused 3-D experts down_proj (one per layer).
-    for i in 0..cfg.num_hidden_layers {
-        let key = format!("{lm}.layers.{i}.mlp.experts.down_proj");
-        if let Some(w) = tensors.get(&key) {
-            let new = ablate_experts_down(w, &r).with_context(|| format!("ablating {key}"))?;
-            tensors.insert(key.clone(), new);
-            modified.push(key);
-        }
+        let fname = path
+            .file_name()
+            .with_context(|| format!("weight path {} has no file name", path.display()))?;
+        candle_core::safetensors::save(&shard, out_dir.join(fname))
+            .with_context(|| format!("writing {}", fname.to_string_lossy()))?;
     }
 
     anyhow::ensure!(
@@ -285,7 +300,18 @@ fn run_ablate(
         "no target weights were found to ablate"
     );
 
-    let output = save_model(&tensors, out_dir, MAX_SHARD_BYTES)?;
+    // A sharded checkpoint carries a sibling index; its weight_map is unchanged
+    // (same file names, same tensor names), so copy it verbatim.
+    let mut output = out_dir.join("model.safetensors");
+    if let Some(idx) = weights
+        .first()
+        .and_then(|p| p.parent())
+        .map(|d| d.join("model.safetensors.index.json"))
+        .filter(|p| p.exists())
+    {
+        std::fs::copy(&idx, out_dir.join("model.safetensors.index.json"))?;
+        output = out_dir.join("model.safetensors.index.json");
+    }
     std::fs::copy(config_path, out_dir.join("config.json"))?;
     std::fs::copy(tokenizer_path, out_dir.join("tokenizer.json"))?;
     for a in aux {
