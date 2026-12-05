@@ -28,6 +28,40 @@ fn default_rms_eps() -> f64 {
 fn default_true() -> bool {
     true
 }
+// Qwen4-Exp config-class defaults for fields the 35B-A3B config.json may omit.
+fn default_hc_count() -> usize {
+    4
+}
+fn default_hc_lowrank() -> usize {
+    320
+}
+fn default_ple_conv() -> usize {
+    4
+}
+fn default_ngram_size() -> usize {
+    3
+}
+fn default_heads_per_ngram() -> usize {
+    8
+}
+fn default_ngram_vocab_base() -> usize {
+    20_000_000
+}
+fn default_ngram_div() -> usize {
+    128
+}
+fn default_seed() -> u64 {
+    1234
+}
+fn default_split_ngram() -> usize {
+    512
+}
+fn default_indexer_kv_heads() -> usize {
+    1
+}
+fn default_indexer_compress_ratio() -> usize {
+    4
+}
 // Qwen4's text_config does not carry `rope_theta`; the real value is resolved
 // in the (not-yet-written) decoder phase. This neutral default only keeps
 // config parsing total until then.
@@ -85,12 +119,48 @@ pub struct Qwen4TextConfig {
     pub linear_num_key_heads: usize,
     pub linear_num_value_heads: usize,
 
-    // --- Sparse indexer (token selection for full-attention layers) ---
+    // --- QSA sparse indexer (token selection for indexed-attention layers) ---
     pub indexer_budget: usize,
     pub indexer_head_dim: usize,
     pub indexer_n_heads: usize,
+    #[serde(default = "default_indexer_kv_heads")]
+    pub indexer_kv_heads: usize,
+    #[serde(default = "default_indexer_compress_ratio")]
+    pub indexer_compress_ratio: usize,
+
+    // --- Hyper-connections (the residual stream is widened x hc_count) ---
+    #[serde(default = "default_hc_count")]
+    pub hc_count: usize,
+    #[serde(default = "default_hc_lowrank")]
+    pub hc_lowrank: usize,
+
+    // --- Parallel Layer Embedding (PLE) / n-gram embedding ---
+    #[serde(default)]
+    pub ple_layer_ids: Vec<usize>,
+    #[serde(default)]
+    pub ple_embed_dim: Option<usize>,
+    #[serde(default = "default_ple_conv")]
+    pub ple_conv_kernel_size: usize,
+    #[serde(default = "default_ngram_size")]
+    pub ngram_size: usize,
+    #[serde(default = "default_heads_per_ngram")]
+    pub heads_per_ngram: usize,
+    #[serde(default = "default_ngram_vocab_base")]
+    pub ngram_vocab_size_base: usize,
+    #[serde(default = "default_ngram_div")]
+    pub make_ngram_vocab_size_divisible_by: usize,
+    #[serde(default = "default_seed")]
+    pub seed: u64,
+    #[serde(default = "default_split_ngram")]
+    pub split_ngram_parts: usize,
 
     // --- Norms / RoPE / misc ---
+    /// Activation of the per-layer output gate; `None` falls back to hidden_act
+    /// (silu). Either "sigmoid" or "silu".
+    #[serde(default)]
+    pub output_gate_type: Option<String>,
+    #[serde(default)]
+    pub attention_dropout: f64,
     #[serde(default = "default_rms_eps")]
     pub rms_norm_eps: f64,
     #[serde(default = "default_rope_theta")]
@@ -103,17 +173,45 @@ pub struct Qwen4TextConfig {
     pub attention_bias: bool,
 }
 
+/// Resolved per-layer attention kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayerKind {
+    /// Gated DeltaNet linear attention.
+    Linear,
+    /// Gated attention with QSA sparse-indexer token selection. (The real
+    /// checkpoint labels these "full_attention"; the config class remaps them
+    /// to "indexed_attention".)
+    Indexed,
+}
+
 impl Qwen4TextConfig {
-    /// Whether layer `layer` uses full attention (vs. linear attention).
-    /// Prefers the explicit `layer_types` list; falls back to the interval for
-    /// any index the list does not cover.
-    pub fn is_full_attention(&self, layer: usize) -> bool {
-        match self.layer_types.get(layer) {
-            Some(t) => t == "full_attention",
+    /// Resolved attention kind of layer `layer`. Prefers the explicit
+    /// `layer_types` list (where only "linear_attention" is linear; everything
+    /// else — "indexed_attention" or the checkpoint's "full_attention" — is
+    /// indexed); falls back to the interval for any index the list omits.
+    pub fn layer_kind(&self, layer: usize) -> LayerKind {
+        let is_linear = match self.layer_types.get(layer) {
+            Some(t) => t == "linear_attention",
             // `is_multiple_of(0)` is false for any real (>0) layer index, which
             // matches "no interval schedule" — so no separate zero guard.
-            None => (layer + 1).is_multiple_of(self.full_attention_interval),
+            None => !(layer + 1).is_multiple_of(self.full_attention_interval),
+        };
+        if is_linear {
+            LayerKind::Linear
+        } else {
+            LayerKind::Indexed
         }
+    }
+
+    /// Whether layer `layer` is an (indexed) attention layer rather than a
+    /// linear-attention (gated DeltaNet) layer.
+    pub fn is_full_attention(&self, layer: usize) -> bool {
+        self.layer_kind(layer) == LayerKind::Indexed
+    }
+
+    /// PLE embedding dim, defaulting to `hidden_size` when unset.
+    pub fn resolved_ple_embed_dim(&self) -> usize {
+        self.ple_embed_dim.unwrap_or(self.hidden_size)
     }
 }
 
@@ -187,20 +285,31 @@ mod tests {
             (t.indexer_budget, t.indexer_head_dim, t.indexer_n_heads),
             (2048, 128, 4)
         );
-        // Absent from the fixture (as in the real config) -> class default true.
+        // Absent from the fixture (as in the real config) -> class defaults.
         assert!(t.norm_topk_prob);
+        assert_eq!((t.hc_count, t.hc_lowrank), (4, 320));
+        assert_eq!((t.indexer_kv_heads, t.indexer_compress_ratio), (1, 4));
+        assert_eq!((t.ngram_size, t.heads_per_ngram), (3, 8));
+        assert_eq!(t.ple_conv_kernel_size, 4);
+        assert!(t.ple_layer_ids.is_empty());
+        assert_eq!(t.resolved_ple_embed_dim(), 2048);
+        assert_eq!(t.output_gate_type, None);
     }
 
     #[test]
     fn hybrid_attention_schedule() {
         let c: Qwen4Config = serde_json::from_str(QWEN4).unwrap();
         let t = &c.text_config;
-        // Explicit layer_types: full attention only at index 3.
+        // Explicit layer_types: indexed attention only at index 3 (the
+        // checkpoint's "full_attention" resolves to Indexed).
+        assert_eq!(t.layer_kind(0), LayerKind::Linear);
+        assert_eq!(t.layer_kind(2), LayerKind::Linear);
+        assert_eq!(t.layer_kind(3), LayerKind::Indexed);
         assert!(!t.is_full_attention(0));
-        assert!(!t.is_full_attention(2));
         assert!(t.is_full_attention(3));
-        // Past the (trimmed) list, fall back to the interval: full every 4th.
+        // Past the (trimmed) list, fall back to the interval: indexed every 4th.
         assert!(t.is_full_attention(7));
         assert!(!t.is_full_attention(8));
+        assert_eq!(t.layer_kind(8), LayerKind::Linear);
     }
 }
