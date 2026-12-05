@@ -62,9 +62,7 @@ pub struct RopeScaling {
     pub original_max_position_embeddings: Option<usize>,
 }
 
-/// Which decoder family a config describes. Only Qwen3 is wired up today;
-/// Llama is recognised so the CLI can give a clear "not yet" instead of a
-/// cryptic weight-shape error.
+/// Which dense decoder family a config describes. Both are fully wired up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Arch {
     Qwen3,
@@ -106,17 +104,26 @@ impl Config {
             self.architectures.join(" ").to_lowercase(),
             self.model_type.to_lowercase()
         );
-        if hay.contains("qwen3") {
+        // Mixture-of-Experts variants (e.g. Qwen3-MoE) share the family name
+        // but replace the per-layer MLP with experts + a gate, so the dense
+        // decoder would fail later with a cryptic missing-tensor error. Refuse
+        // up front with a clear message.
+        if hay.contains("moe") {
+            bail!("Mixture-of-Experts model detected (architectures={:?}, model_type={:?}); monk abliterates dense models only (Qwen3, Llama), not MoE.",
+                self.architectures, self.model_type)
+        } else if hay.contains("qwen3") {
             Ok(Arch::Qwen3)
         } else if hay.contains("qwen2") {
             // Qwen2 is close to Qwen3 but lacks per-head q/k norm and uses qkv
             // bias; refuse rather than silently mis-run it.
-            bail!("Qwen2 detected; monk currently supports Qwen3 (and recognises Llama). Qwen2 support is not wired up yet.")
+            bail!(
+                "Qwen2 detected; monk supports Qwen3 and Llama. Qwen2 support is not wired up yet."
+            )
         } else if hay.contains("llama") {
             Ok(Arch::Llama)
         } else {
             bail!(
-                "could not identify a supported architecture from config (architectures={:?}, model_type={:?}); monk supports Qwen3 today",
+                "could not identify a supported architecture from config (architectures={:?}, model_type={:?}); monk supports dense Qwen3 and Llama.",
                 self.architectures, self.model_type
             )
         }
@@ -126,5 +133,43 @@ impl Config {
         let text = std::fs::read_to_string(path)
             .map_err(|e| anyhow::anyhow!("reading {}: {e}", path.display()))?;
         Ok(serde_json::from_str(&text)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Minimal required fields; arch() only reads architectures/model_type.
+    const DIMS: &str = r#""vocab_size":1,"hidden_size":1,"intermediate_size":1,"num_hidden_layers":1,"num_attention_heads":1"#;
+
+    fn cfg(head: &str) -> Config {
+        serde_json::from_str(&format!("{{{head},{DIMS}}}")).unwrap()
+    }
+
+    #[test]
+    fn detects_qwen3_and_llama() {
+        assert_eq!(cfg(r#""model_type":"qwen3""#).arch().unwrap(), Arch::Qwen3);
+        assert_eq!(
+            cfg(r#""architectures":["LlamaForCausalLM"]"#)
+                .arch()
+                .unwrap(),
+            Arch::Llama
+        );
+    }
+
+    #[test]
+    fn rejects_moe_before_matching_family() {
+        // Must not be mis-detected as Qwen3 just because the name contains it.
+        assert!(cfg(r#""model_type":"qwen3_moe""#).arch().is_err());
+        assert!(cfg(r#""architectures":["Qwen3MoeForCausalLM"]"#)
+            .arch()
+            .is_err());
+    }
+
+    #[test]
+    fn rejects_qwen2_and_unknown() {
+        assert!(cfg(r#""model_type":"qwen2""#).arch().is_err());
+        assert!(cfg(r#""model_type":"mistral""#).arch().is_err());
     }
 }

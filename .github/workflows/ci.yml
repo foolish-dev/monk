@@ -20,3 +20,5 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Build
         run: cargo build --locked
+      - name: Test
+        run: cargo test --locked
