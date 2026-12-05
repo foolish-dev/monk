@@ -2,7 +2,7 @@
 // Copyright (C) 2026  foolish-dev
 //! monk — a distilled Rust abliteration tool.
 //!
-//! Removes the "refusal direction" from a Qwen3 or Llama model by
+//! Removes the "refusal direction" from a Qwen2, Qwen3, or Llama model by
 //! orthogonalizing it out of every residual-stream-writing weight. An
 //! independent Rust rewrite of the core workflow of heretic
 //! (https://github.com/p-e-w/heretic, AGPL-3.0).
@@ -30,7 +30,7 @@ use tokenizers::Tokenizer;
 #[derive(Parser, Debug)]
 #[command(
     name = "monk",
-    about = "Distilled Rust abliteration for Qwen3/Llama models"
+    about = "Distilled Rust abliteration for Qwen2/Qwen3/Llama models"
 )]
 struct Cli {
     #[command(subcommand)]

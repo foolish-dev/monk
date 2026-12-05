@@ -62,9 +62,10 @@ pub struct RopeScaling {
     pub original_max_position_embeddings: Option<usize>,
 }
 
-/// Which dense decoder family a config describes. Both are fully wired up.
+/// Which dense decoder family a config describes. All are fully wired up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Arch {
+    Qwen2,
     Qwen3,
     Llama,
 }
@@ -114,11 +115,9 @@ impl Config {
         } else if hay.contains("qwen3") {
             Ok(Arch::Qwen3)
         } else if hay.contains("qwen2") {
-            // Qwen2 is close to Qwen3 but lacks per-head q/k norm and uses qkv
-            // bias; refuse rather than silently mis-run it.
-            bail!(
-                "Qwen2 detected; monk supports Qwen3 and Llama. Qwen2 support is not wired up yet."
-            )
+            // Qwen2 is close to Qwen3 but lacks per-head q/k norm and puts a
+            // bias on q/k/v (not o_proj); the decoder handles both differences.
+            Ok(Arch::Qwen2)
         } else if hay.contains("llama") {
             Ok(Arch::Llama)
         } else {
@@ -168,8 +167,20 @@ mod tests {
     }
 
     #[test]
-    fn rejects_qwen2_and_unknown() {
-        assert!(cfg(r#""model_type":"qwen2""#).arch().is_err());
+    fn detects_qwen2() {
+        assert_eq!(cfg(r#""model_type":"qwen2""#).arch().unwrap(), Arch::Qwen2);
+        assert_eq!(
+            cfg(r#""architectures":["Qwen2ForCausalLM"]"#)
+                .arch()
+                .unwrap(),
+            Arch::Qwen2
+        );
+        // Qwen2-MoE is still rejected — the MoE guard runs before the family.
+        assert!(cfg(r#""model_type":"qwen2_moe""#).arch().is_err());
+    }
+
+    #[test]
+    fn rejects_unknown() {
         assert!(cfg(r#""model_type":"mistral""#).arch().is_err());
     }
 }

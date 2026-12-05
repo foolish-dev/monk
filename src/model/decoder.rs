@@ -7,10 +7,11 @@
 // extended to return the per-layer residual stream, which abliteration needs
 // and the upstream models do not expose.
 //
-//! A minimal, inference-only decoder (Qwen3 and Llama family) that returns
-//! residual-stream activations. Qwen3 and Llama share one structure; the only
-//! differences are Qwen3's per-head q/k RMSNorm and Llama-3.x's RoPE scaling.
-//! No KV cache: monk only ever runs a single prefill per prompt.
+//! A minimal, inference-only decoder (Qwen2/Qwen3/Llama family) that returns
+//! residual-stream activations. The three share one structure; the only
+//! differences are Qwen3's per-head q/k RMSNorm, Qwen2's bias on q/k/v (but not
+//! o_proj), and Llama-3.x's RoPE scaling. No KV cache: monk only ever runs a
+//! single prefill per prompt.
 
 use crate::config::{Arch, Config};
 use anyhow::{bail, Result};
@@ -149,7 +150,12 @@ impl Attention {
     fn new(cfg: &Config, arch: Arch, rotary: Arc<Rotary>, vb: VarBuilder) -> Result<Self> {
         let hd = cfg.head_dim();
         let (nh, nkv) = (cfg.num_attention_heads, cfg.num_kv_heads());
-        let b = cfg.attention_bias;
+        // Qwen2 carries a bias on q/k/v but not o_proj; Qwen3 and Llama use
+        // none (their configs' attention_bias, normally false).
+        let (qkv_bias, o_bias) = match arch {
+            Arch::Qwen2 => (true, false),
+            Arch::Qwen3 | Arch::Llama => (cfg.attention_bias, cfg.attention_bias),
+        };
         let (q_norm, k_norm) = if arch == Arch::Qwen3 {
             (
                 Some(rms_norm(hd, cfg.rms_norm_eps, vb.pp("q_norm"))?),
@@ -159,10 +165,10 @@ impl Attention {
             (None, None)
         };
         Ok(Self {
-            q_proj: linear_b(cfg.hidden_size, nh * hd, b, vb.pp("q_proj"))?,
-            k_proj: linear_b(cfg.hidden_size, nkv * hd, b, vb.pp("k_proj"))?,
-            v_proj: linear_b(cfg.hidden_size, nkv * hd, b, vb.pp("v_proj"))?,
-            o_proj: linear_b(nh * hd, cfg.hidden_size, b, vb.pp("o_proj"))?,
+            q_proj: linear_b(cfg.hidden_size, nh * hd, qkv_bias, vb.pp("q_proj"))?,
+            k_proj: linear_b(cfg.hidden_size, nkv * hd, qkv_bias, vb.pp("k_proj"))?,
+            v_proj: linear_b(cfg.hidden_size, nkv * hd, qkv_bias, vb.pp("v_proj"))?,
+            o_proj: linear_b(nh * hd, cfg.hidden_size, o_bias, vb.pp("o_proj"))?,
             q_norm,
             k_norm,
             num_heads: nh,

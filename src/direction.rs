@@ -10,10 +10,10 @@ use tokenizers::Tokenizer;
 
 /// Chat framing so the last-token activation is the model "about to answer",
 /// which is where the refusal decision lives. Uses the family's own template
-/// (Qwen3 ChatML / Llama-3.x header tokens).
+/// (Qwen2/Qwen3 ChatML / Llama-3.x header tokens).
 pub(crate) fn template(arch: Arch, prompt: &str) -> String {
     match arch {
-        Arch::Qwen3 => {
+        Arch::Qwen2 | Arch::Qwen3 => {
             format!("<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n")
         }
         Arch::Llama => format!(
