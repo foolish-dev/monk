@@ -28,42 +28,63 @@ pub struct GatedResidual {
     hc_norm: Qwen4RmsNorm,
     down: Linear,
     up: Linear,
-    block_inject: Linear,
+    /// Present only when `use_combine` (the per-sub-block mixers); the final
+    /// model-level `hyper_connection_mixer` is built with `use_combine=false`
+    /// and only collapses the wide stream to `(.., hidden)`.
+    block_inject: Option<Linear>,
     hc_count: usize,
     hidden: usize,
 }
 
 impl GatedResidual {
-    pub fn new(cfg: &Qwen4TextConfig, vb: VarBuilder) -> Result<Self> {
+    pub fn new(cfg: &Qwen4TextConfig, vb: VarBuilder, use_combine: bool) -> Result<Self> {
         let hc = cfg.hc_count;
         let h = cfg.hidden_size;
         let wide = hc * h;
+        let block_inject = if use_combine {
+            Some(linear_no_bias(wide, hc, vb.pp("block_inject_weight"))?)
+        } else {
+            None
+        };
         Ok(Self {
             hc_norm: Qwen4RmsNorm::new(wide, cfg.rms_norm_eps, Some(h), vb.pp("hc_norm"))?,
             down: linear_no_bias(wide, cfg.hc_lowrank, vb.pp("input_mix_weight_down"))?,
             up: linear_no_bias(cfg.hc_lowrank, wide, vb.pp("input_mix_weight_up"))?,
-            block_inject: linear_no_bias(wide, hc, vb.pp("block_inject_weight"))?,
+            block_inject,
             hc_count: hc,
             hidden: h,
         })
     }
 
-    /// `wide`: `(B, T, hc_count*hidden)` -> (`mixed` `(B,T,hidden)`,
-    /// `injection_weights` `(B,T,hc_count)`).
-    pub fn forward(&self, wide: &Tensor) -> Result<(Tensor, Tensor)> {
+    /// Shared: normalise the wide stream and produce the mixed `(B,T,H)` input.
+    fn normed_and_mixed(&self, wide: &Tensor) -> Result<(Tensor, Tensor)> {
         let (b, t, _) = wide.dims3()?;
         let normed = self.hc_norm.forward(wide)?; // (B,T,hc*H)
-
         let mix = ops::silu(&(self.down.forward(&normed)? / self.hc_count as f64)?)?;
         let mix = ops::sigmoid(&self.up.forward(&mix)?)?; // (B,T,hc*H)
-
         let mix = mix.reshape((b, t, self.hc_count, self.hidden))?;
         let normed_hc = normed.reshape((b, t, self.hc_count, self.hidden))?;
         let mixed = (mix * normed_hc)?.mean(2)?; // mean over hc -> (B,T,H)
+        Ok((normed, mixed))
+    }
 
+    /// `wide`: `(B, T, hc_count*hidden)` -> (`mixed` `(B,T,hidden)`,
+    /// `injection_weights` `(B,T,hc_count)`). Requires `use_combine=true`.
+    pub fn forward(&self, wide: &Tensor) -> Result<(Tensor, Tensor)> {
+        let (normed, mixed) = self.normed_and_mixed(wide)?;
+        let block_inject = self
+            .block_inject
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("GatedResidual::forward needs use_combine=true"))?;
         let inject =
-            (ops::sigmoid(&(self.block_inject.forward(&normed)? / self.hc_count as f64)?)? * 2.0)?; // (B,T,hc)
+            (ops::sigmoid(&(block_inject.forward(&normed)? / self.hc_count as f64)?)? * 2.0)?;
         Ok((mixed, inject))
+    }
+
+    /// Collapse the wide stream to `(B,T,hidden)` with no injection weights
+    /// (the model-level final mixer, `use_combine=false`).
+    pub fn forward_mix(&self, wide: &Tensor) -> Result<Tensor> {
+        Ok(self.normed_and_mixed(wide)?.1)
     }
 }
 
@@ -130,7 +151,7 @@ mod tests {
             Tensor::from_vec(binj.clone(), (hc, wide), &dev).unwrap(),
         );
         let vb = VarBuilder::from_tensors(w, DType::F32, &dev);
-        let gr = GatedResidual::new(&c, vb).unwrap();
+        let gr = GatedResidual::new(&c, vb, true).unwrap();
 
         let x = fill(wide, 99);
         let xt = Tensor::from_vec(x.clone(), (1, 1, wide), &dev).unwrap();
