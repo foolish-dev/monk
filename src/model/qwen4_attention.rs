@@ -14,9 +14,13 @@
 //! and an output gate, per-head RMSNorm on q/k (Qwen4's `(1+w)` form), RoPE,
 //! GQA, causal masking, `attn_out * sigmoid(gate)`, then `o_proj`.
 //!
-//! Blind-port caveat: the RoPE base (`rope_theta`) comes from the config
-//! default here (the real `rope_parameters` are not parsed), so absolute
-//! numerics are unvalidated — but causality and shapes are tested.
+//! RoPE is **partial** (Qwen4's `partial_rotary_factor`, 0.25): only the first
+//! `rotary_dim = 0.25 * head_dim` dims of each head are rotated, the rest pass
+//! through, and the frequency base divides by `rotary_dim` (not head_dim). The
+//! base (`rope_theta`) and factor are read from `rope_parameters`. This module's
+//! output is numerically validated against the HF reference (see
+//! `examples/qwen4_val.rs`); for text prompts mRoPE collapses to this partial
+//! RoPE, and the QSA indexer is a no-op under the token budget.
 
 use anyhow::Result;
 use candle_core::{DType, Device, Tensor, D};
@@ -45,6 +49,9 @@ pub struct GatedAttention {
     num_heads: usize,
     num_kv_heads: usize,
     head_dim: usize,
+    /// Dims per head that RoPE rotates (Qwen4: `0.25 * head_dim`); the rest pass
+    /// through unrotated.
+    rotary_dim: usize,
     rope_theta: f64,
 }
 
@@ -64,15 +71,21 @@ impl GatedAttention {
             num_heads: nh,
             num_kv_heads: nkv,
             head_dim: hd,
-            rope_theta: cfg.rope_theta,
+            rotary_dim: cfg.rotary_dim(),
+            rope_theta: cfg.resolved_rope_theta(),
         })
     }
 
-    /// RoPE cos/sin of shape `(seq, head_dim/2)` for a prefill from position 0.
+    /// RoPE cos/sin of shape `(seq, rotary_dim/2)` for a prefill from position 0.
+    /// The frequency base divides by `rotary_dim` (partial rotary), not head_dim.
     fn rope(&self, seq: usize, dt: DType, dev: &Device) -> candle_core::Result<(Tensor, Tensor)> {
-        let half = self.head_dim / 2;
+        let half = self.rotary_dim / 2;
         let inv: Vec<f32> = (0..half)
-            .map(|i| 1.0 / (self.rope_theta.powf((2 * i) as f64 / self.head_dim as f64)) as f32)
+            .map(|i| {
+                1.0 / (self
+                    .rope_theta
+                    .powf((2 * i) as f64 / self.rotary_dim as f64)) as f32
+            })
             .collect();
         let inv = Tensor::from_vec(inv, (1, half), dev)?;
         let t = Tensor::arange(0u32, seq as u32, dev)?
@@ -107,8 +120,8 @@ impl GatedAttention {
             .contiguous()?;
 
         let (cos, sin) = self.rope(t, x.dtype(), x.device())?;
-        let q = candle_nn::rotary_emb::rope(&q, &cos, &sin)?;
-        let k = candle_nn::rotary_emb::rope(&k, &cos, &sin)?;
+        let q = apply_partial_rope(&q, &cos, &sin, self.rotary_dim)?;
+        let k = apply_partial_rope(&k, &cos, &sin, self.rotary_dim)?;
 
         let rep = nh / nkv;
         let k = repeat_kv(k, rep)?;
@@ -124,6 +137,24 @@ impl GatedAttention {
         let out = (out * ops::sigmoid(&gate)?)?;
         Ok(self.o_proj.forward(&out)?)
     }
+}
+
+/// Apply NeoX RoPE to the first `rot` dims of each head (`x`: `(B,H,T,D)`),
+/// passing the remaining `D - rot` dims through unrotated (Qwen4 partial rotary).
+fn apply_partial_rope(
+    x: &Tensor,
+    cos: &Tensor,
+    sin: &Tensor,
+    rot: usize,
+) -> candle_core::Result<Tensor> {
+    let d = x.dim(D::Minus1)?;
+    let x = x.contiguous()?;
+    if rot >= d {
+        return candle_nn::rotary_emb::rope(&x, cos, sin);
+    }
+    let x_rot = candle_nn::rotary_emb::rope(&x.narrow(D::Minus1, 0, rot)?.contiguous()?, cos, sin)?;
+    let x_pass = x.narrow(D::Minus1, rot, d - rot)?;
+    Tensor::cat(&[x_rot, x_pass], D::Minus1)
 }
 
 /// `(T, T)` additive mask: 0 on/below the diagonal, -inf above (no future leak).

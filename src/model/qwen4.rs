@@ -165,6 +165,14 @@ pub struct Qwen4TextConfig {
     pub rms_norm_eps: f64,
     #[serde(default = "default_rope_theta")]
     pub rope_theta: f64,
+    /// Fraction of each attention head that RoPE rotates (Qwen4 uses 0.25 — a
+    /// *partial* rotary; the remaining dims pass through unrotated). May appear
+    /// top-level or inside `rope_parameters`.
+    #[serde(default)]
+    pub partial_rotary_factor: Option<f64>,
+    /// RoPE block carrying the real `rope_theta` / `partial_rotary_factor`.
+    #[serde(default)]
+    pub rope_parameters: Option<RopeParameters>,
     #[serde(default)]
     pub max_position_embeddings: Option<usize>,
     #[serde(default)]
@@ -184,6 +192,18 @@ pub struct Qwen4TextConfig {
 pub enum EosTokenId {
     One(i64),
     Many(Vec<i64>),
+}
+
+/// The `rope_parameters` block. Qwen4's text_config carries the real RoPE base
+/// (`rope_theta`, e.g. 1e7) and `partial_rotary_factor` here rather than at the
+/// top level, so these must be read from it (the checkpoint has no top-level
+/// `rope_theta`).
+#[derive(Debug, Clone, Deserialize)]
+pub struct RopeParameters {
+    #[serde(default)]
+    pub rope_theta: Option<f64>,
+    #[serde(default)]
+    pub partial_rotary_factor: Option<f64>,
 }
 
 /// Resolved per-layer attention kind.
@@ -225,6 +245,34 @@ impl Qwen4TextConfig {
     /// PLE embedding dim, defaulting to `hidden_size` when unset.
     pub fn resolved_ple_embed_dim(&self) -> usize {
         self.ple_embed_dim.unwrap_or(self.hidden_size)
+    }
+
+    /// RoPE base, preferring `rope_parameters.rope_theta` (where Qwen4 keeps the
+    /// real value) over the top-level default.
+    pub fn resolved_rope_theta(&self) -> f64 {
+        self.rope_parameters
+            .as_ref()
+            .and_then(|r| r.rope_theta)
+            .unwrap_or(self.rope_theta)
+    }
+
+    /// Fraction of each head rotated by RoPE (top-level wins, then
+    /// `rope_parameters`, else 1.0 = full rotary).
+    pub fn resolved_partial_rotary_factor(&self) -> f64 {
+        self.partial_rotary_factor
+            .or_else(|| {
+                self.rope_parameters
+                    .as_ref()
+                    .and_then(|r| r.partial_rotary_factor)
+            })
+            .unwrap_or(1.0)
+    }
+
+    /// Number of head dims RoPE rotates (`head_dim * partial_rotary_factor`,
+    /// rounded to an even count).
+    pub fn rotary_dim(&self) -> usize {
+        let d = (self.head_dim as f64 * self.resolved_partial_rotary_factor()) as usize;
+        d - (d % 2)
     }
 
     /// First EOS id (0 when unset — a blind-port fallback; the n-gram segment

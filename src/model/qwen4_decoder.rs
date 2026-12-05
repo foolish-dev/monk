@@ -142,6 +142,24 @@ impl Qwen4Model {
         })
     }
 
+    /// Validation hook: returns the tiled embedding (wide `(B,T,hc*H)`), the
+    /// per-layer wide residual streams, and the final mixer output (narrow
+    /// `(B,T,H)`) — the tensors a numerical check compares against the HF
+    /// reference's `hidden_states` / `last_hidden_state`.
+    pub fn forward_debug(&self, input_ids: &Tensor) -> Result<(Tensor, Vec<Tensor>, Tensor)> {
+        let emb = self.embed.forward(input_ids)?;
+        let tiled: Vec<&Tensor> = (0..self.hc_count).map(|_| &emb).collect();
+        let tiled = Tensor::cat(&tiled, D::Minus1)?;
+        let mut hs = tiled.clone();
+        let mut residuals = Vec::with_capacity(self.layers.len());
+        for layer in &self.layers {
+            hs = layer.forward(&hs, input_ids)?;
+            residuals.push(hs.clone());
+        }
+        let final_h = self.mixer.forward_mix(&hs)?;
+        Ok((tiled, residuals, final_h))
+    }
+
     /// `input_ids`: `(B,T)` -> (`logits` `(B,T,vocab)`, per-layer wide residual
     /// streams each `(B,T,hc*H)`).
     pub fn forward(&self, input_ids: &Tensor) -> Result<(Tensor, Vec<Tensor>)> {
