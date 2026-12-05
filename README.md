@@ -40,9 +40,13 @@ This is the **distilled core**, not a port of all of heretic:
 
 - **Architecture:** Qwen3 and Llama-family (dense). They share one decoder; the
   only differences are Qwen3's per-head q/k RMSNorm and Llama-3.x's RoPE scaling,
-  both handled. Other families (incl. MoE) are rejected with a clear message.
-- **Method:** directional ablation ("abliteration") via weight orthogonalization.
-  No ARA, no Optuna TPE sweep, no extra scorers, no reproducibility manifests.
+  both handled. MoE families are rejected with a clear message — except an
+  **experimental Qwen4-Exp port** (unmerged, blind scaffolding; see below).
+- **Method:** directional ablation ("abliteration") via weight orthogonalization,
+  with **Projected Abliteration** — the refusal direction is first projected
+  orthogonal to the benign direction (heretic's `orthogonalize_direction`), on by
+  default (`--no-orthogonalize` to disable). No ARA, no Optuna TPE sweep, no extra
+  scorers, no reproducibility manifests.
 - **Direction:** estimated from a built-in contrastive prompt set; the source
   layer is auto-picked by strongest harmful/harmless separation (or forced with
   `--layer`).
@@ -58,6 +62,22 @@ This is the **distilled core**, not a port of all of heretic:
 > acceptable" to "maybe they're looking for alternative methods" — the expected
 > shift, though modest on so small a model. For a strong refuser, use a larger
 > instruct model.
+
+### Experimental: Qwen4-Exp port
+
+The `qwen4` branch carries a full, **blind** Rust port of the experimental
+**Qwen4-Exp** architecture (`model_type: qwen4_moe`, ~57B params): hybrid
+GatedDeltaNet / gated-attention layers, a 256-expert MoE (top-8 routed + a
+shared expert), hyper-connections (the residual stream widened ×`hc_count`), and
+the n-gram per-layer embedding (PLE). It is **shape-verified only** — every
+module has shape/logic tests, the self-contained math (RMSNorm, MoE routing,
+splitmix64 n-gram hashing) is checked against references, and the whole model
+composes end-to-end on a tiny synthetic instance; but the full numerics are
+**unvalidated**: the ~114 GB bf16 weights can't load on a workstation, and the
+abliteration pipeline isn't wired to it yet. `monk` detects such a model and
+says so rather than attempting it. This is scaffolding to validate and finish on
+a machine that can run the model — **not** part of the distilled, validated core
+above.
 
 ## Usage
 
@@ -92,6 +112,7 @@ Esc quits.
 | `--harmless <file>` | newline-delimited benign prompts (default: built-in) |
 | `--max-prompts <n>` | cap prompts per set |
 | `--dtype <bf16\|f32>` | forward-pass precision (default `bf16`; `f32` doubles RAM) |
+| `--no-orthogonalize` | ablate the raw refusal direction (disable Projected Abliteration) |
 
 The output directory gets a merged `model.safetensors` plus the original
 `config.json`, `tokenizer.json`, and tokenizer/generation aux files, ready to
@@ -108,7 +129,10 @@ one copy of the model — a dense ~4B abliterates in ~8 GB of RAM. Pass
    minimal Qwen3 forward and grab the last-token residual-stream activation at
    every layer.
 2. **Estimate the direction** — `mean(harmful) − mean(harmless)` at the chosen
-   layer, normalized to a unit vector `r`.
+   layer, normalized to a unit vector `r`. By default (**Projected Abliteration**)
+   `r` is then projected orthogonal to the benign direction and renormalized, so
+   only the refusal-specific component is removed; `--no-orthogonalize` keeps the
+   raw difference.
 3. **Orthogonalize** — for the embedding and every layer's attention output
    (`o_proj`) and MLP output (`down_proj`), remove the `r` component:
    `W' = W − r (rᵀW)` (or the column form for the embedding).
