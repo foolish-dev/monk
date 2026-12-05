@@ -93,6 +93,7 @@ impl App {
             harmful: None,
             harmless: None,
             max_prompts: None,
+            dtype: candle_core::DType::BF16,
         };
 
         let (tx, rx) = mpsc::channel();

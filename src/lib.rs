@@ -69,6 +69,9 @@ struct AbliterateArgs {
     /// Cap the number of prompts used per set.
     #[arg(long)]
     max_prompts: Option<usize>,
+    /// Forward-pass precision: bf16 (lean, default) or f32 (2x RAM).
+    #[arg(long, default_value = "bf16")]
+    dtype: String,
 }
 
 #[derive(Parser, Debug)]
@@ -99,6 +102,8 @@ pub struct AbliterateParams {
     pub harmful: Option<PathBuf>,
     pub harmless: Option<PathBuf>,
     pub max_prompts: Option<usize>,
+    /// Precision of the forward pass (bf16 halves peak RAM vs f32).
+    pub dtype: DType,
 }
 
 struct Loaded {
@@ -112,8 +117,8 @@ struct Loaded {
     aux: Vec<PathBuf>,
 }
 
-/// Resolve, parse config, load tokenizer, and build the f32 CPU model.
-fn load(source: &str, report: &dyn Fn(Event)) -> Result<Loaded> {
+/// Resolve, parse config, load tokenizer, and build the CPU model.
+fn load(source: &str, dtype: DType, report: &dyn Fn(Event)) -> Result<Loaded> {
     log(report, format!("resolving {source}"));
     let files = hub::resolve(source, report)?;
     let cfg = Config::load(&files.config)?;
@@ -131,7 +136,7 @@ fn load(source: &str, report: &dyn Fn(Event)) -> Result<Loaded> {
         .map_err(|e| anyhow::anyhow!("loading tokenizer: {e}"))?;
     let device = Device::Cpu;
     let vb = unsafe {
-        VarBuilder::from_mmaped_safetensors(&files.weights, DType::F32, &device)
+        VarBuilder::from_mmaped_safetensors(&files.weights, dtype, &device)
             .context("mmapping weights")?
     };
     let model = Model::load(&cfg, arch, vb)?;
@@ -170,7 +175,16 @@ fn read_prompts(
 
 /// The full abliteration pipeline, reporting progress through `report`.
 pub fn abliterate(p: &AbliterateParams, report: &dyn Fn(Event)) -> Result<ablate::Report> {
-    let l = load(&p.model, report)?;
+    let Loaded {
+        cfg,
+        arch,
+        tokenizer,
+        model,
+        weights,
+        config_path,
+        tokenizer_path,
+        aux,
+    } = load(&p.model, p.dtype, report)?;
 
     let harmful = read_prompts(&p.harmful, prompts::HARMFUL, p.max_prompts)?;
     let harmless = read_prompts(&p.harmless, prompts::HARMLESS, p.max_prompts)?;
@@ -183,32 +197,31 @@ pub fn abliterate(p: &AbliterateParams, report: &dyn Fn(Event)) -> Result<ablate
         ),
     );
     let (layer, dir) = direction::estimate(
-        &l.model,
-        &l.tokenizer,
-        l.arch,
-        &harmful,
-        &harmless,
-        p.layer,
-        report,
+        &model, &tokenizer, arch, &harmful, &harmless, p.layer, report,
     )?;
     log(
         report,
         format!("refusal direction taken from layer {layer}"),
     );
 
+    // Free the forward model (the big RAM user) before loading the weights
+    // again for the export — keeps peak memory at one model, not two.
+    drop(model);
+    drop(tokenizer);
+
     log(
         report,
         format!("ablating and exporting to {}", p.output.display()),
     );
     let out = ablate::run(
-        &l.weights,
+        &weights,
         &dir,
-        &l.cfg,
+        &cfg,
         p.skip_embed,
         &p.output,
-        &l.config_path,
-        &l.tokenizer_path,
-        &l.aux,
+        &config_path,
+        &tokenizer_path,
+        &aux,
     )?;
     log(
         report,
@@ -232,6 +245,15 @@ fn stderr_reporter(ev: Event) {
     }
 }
 
+/// Parse a forward-pass dtype string.
+fn parse_dtype(s: &str) -> Result<DType> {
+    match s.to_lowercase().as_str() {
+        "bf16" | "bfloat16" => Ok(DType::BF16),
+        "f32" | "float32" | "fp32" => Ok(DType::F32),
+        other => anyhow::bail!("unknown --dtype {other:?} (use bf16 or f32)"),
+    }
+}
+
 fn run_abliterate(args: AbliterateArgs) -> Result<()> {
     let params = AbliterateParams {
         model: args.model,
@@ -241,6 +263,7 @@ fn run_abliterate(args: AbliterateArgs) -> Result<()> {
         harmful: args.harmful,
         harmless: args.harmless,
         max_prompts: args.max_prompts,
+        dtype: parse_dtype(&args.dtype)?,
     };
     let out = abliterate(&params, &stderr_reporter)?;
     println!(
@@ -252,7 +275,7 @@ fn run_abliterate(args: AbliterateArgs) -> Result<()> {
 }
 
 fn run_generate(args: GenerateArgs) -> Result<()> {
-    let l = load(&args.model, &stderr_reporter)?;
+    let l = load(&args.model, DType::BF16, &stderr_reporter)?;
     let eos = l.cfg.eos_ids();
     let text = generate::generate(
         &l.model,

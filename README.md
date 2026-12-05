@@ -91,13 +91,16 @@ Esc quits.
 | `--harmful <file>` | newline-delimited refusal-eliciting prompts (default: built-in) |
 | `--harmless <file>` | newline-delimited benign prompts (default: built-in) |
 | `--max-prompts <n>` | cap prompts per set |
+| `--dtype <bf16\|f32>` | forward-pass precision (default `bf16`; `f32` doubles RAM) |
 
 The output directory gets a merged `model.safetensors` plus the original
 `config.json`, `tokenizer.json`, and tokenizer/generation aux files, ready to
 load with transformers, llama.cpp (after GGUF conversion), etc.
 
-Runs on **CPU** in f32. The whole model is held in memory during export, so RAM
-is the practical size limit.
+Runs on **CPU**. The forward pass defaults to bf16, and the forward model is
+freed before the export step loads the weights again, so peak memory is roughly
+one copy of the model — a dense ~4B abliterates in ~8 GB of RAM. Pass
+`--dtype f32` for a higher-precision direction estimate at double the RAM.
 
 ## How it works
 
