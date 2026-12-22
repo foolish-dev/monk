@@ -91,9 +91,7 @@ impl DecoderLayer {
     }
 
     /// Like [`forward`](Self::forward) but also returns the attention block's
-    /// 2048-dim mixed input (`(B,T,H)`) — the per-layer residual readout the
-    /// abliteration direction is estimated from (the wide `hc*H` stream is not a
-    /// single residual; the block-input is the consistent hidden-size signal).
+    /// 2048-dim mixed input (`(B,T,H)`).
     pub fn forward_capture(&self, hidden: &Tensor, input_ids: &Tensor) -> Result<(Tensor, Tensor)> {
         let (b, t, _) = hidden.dims3()?;
         let h = self.hidden;
@@ -176,22 +174,31 @@ impl Qwen4Model {
         Ok((tiled, residuals, final_h))
     }
 
-    /// Per-layer **last-token** residual readout for abliteration: each layer's
-    /// attention-block 2048-dim mixed input, dropped to `(hidden,)` in f32.
-    /// `num_hidden_layers` tensors — the hidden-size signal the refusal
-    /// direction is estimated from (mirrors the dense path's
-    /// `last_token_residuals`, but in hidden- not wide-space).
+    /// Per-layer **last-token** residual readout for abliteration: the
+    /// hyper-connection residual streams after each layer, summed over the
+    /// `hc_count` streams and dropped to `(hidden,)` in f32.
+    ///
+    /// The residual-writers add the same hidden-size block output to every
+    /// stream (scaled by a per-stream scalar), so the refusal direction lives in
+    /// this hidden space. The attention block's *mixed input* is NOT a usable
+    /// readout: the mixer applies a per-feature gain and a per-feature sigmoid
+    /// gate before averaging the streams, so a direction estimated there does not
+    /// match what the writers write (and ablating it barely moves refusals).
     pub fn last_token_readouts(&self, input_ids: &Tensor) -> Result<Vec<Tensor>> {
         let (_, seq) = input_ids.dims2()?;
         let emb = self.embed.forward(input_ids)?;
         let tiled: Vec<&Tensor> = (0..self.hc_count).map(|_| &emb).collect();
         let mut hs = Tensor::cat(&tiled, D::Minus1)?;
+        let hidden = emb.dim(D::Minus1)?;
         let mut out = Vec::with_capacity(self.layers.len());
         for layer in &self.layers {
-            let (new_hs, mixed) = layer.forward_capture(&hs, input_ids)?;
-            hs = new_hs;
-            let last = mixed.narrow(1, seq - 1, 1)?.squeeze(1)?.squeeze(0)?;
-            out.push(last.to_dtype(candle_core::DType::F32)?);
+            hs = layer.forward(&hs, input_ids)?;
+            let last = hs
+                .narrow(1, seq - 1, 1)?
+                .reshape((self.hc_count, hidden))?
+                .to_dtype(candle_core::DType::F32)?
+                .sum(0)?;
+            out.push(last);
         }
         Ok(out)
     }
