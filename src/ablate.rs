@@ -76,9 +76,10 @@ pub(crate) fn save_model(
 }
 
 /// Remove the component along unit direction `r` (length = hidden) from `w`,
-/// along `axis` (0 = rows are the hidden dim, 1 = columns are). Math in f32,
-/// result cast back to `w`'s original dtype.
-pub(crate) fn ablate_axis(w: &Tensor, r: &Tensor, axis: usize) -> Result<Tensor> {
+/// along `axis` (0 = rows are the hidden dim, 1 = columns are), scaled by
+/// `strength` (1.0 = full projection; >1 over-removes). Math in f32, result
+/// cast back to `w`'s original dtype.
+pub(crate) fn ablate_axis(w: &Tensor, r: &Tensor, axis: usize, strength: f32) -> Result<Tensor> {
     let orig = w.dtype();
     let w32 = w.to_dtype(candle_core::DType::F32)?;
     let hidden = r.dim(0)?;
@@ -87,13 +88,13 @@ pub(crate) fn ablate_axis(w: &Tensor, r: &Tensor, axis: usize) -> Result<Tensor>
             // w: (hidden, in). proj = r (rᵀ w)
             let rt_w = r.reshape((1, hidden))?.matmul(&w32)?; // (1, in)
             let proj = r.reshape((hidden, 1))?.matmul(&rt_w)?; // (hidden, in)
-            (w32 - proj)?
+            (w32 - (proj * strength as f64)?)?
         }
         1 => {
             // w: (rows, hidden). proj = (w r) rᵀ
             let w_r = w32.matmul(&r.reshape((hidden, 1))?)?; // (rows, 1)
             let proj = w_r.matmul(&r.reshape((1, hidden))?)?; // (rows, hidden)
-            (w32 - proj)?
+            (w32 - (proj * strength as f64)?)?
         }
         _ => unreachable!(),
     };
@@ -146,7 +147,7 @@ pub fn run(
     let mut modified = Vec::new();
     for (key, axis) in targets {
         if let Some(w) = tensors.get(&key) {
-            let new = ablate_axis(w, &r, axis).with_context(|| format!("ablating {key}"))?;
+            let new = ablate_axis(w, &r, axis, 1.0).with_context(|| format!("ablating {key}"))?;
             tensors.insert(key.clone(), new);
             modified.push(key);
         }

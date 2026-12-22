@@ -13,6 +13,7 @@ pub mod direction;
 pub mod generate;
 pub mod hub;
 pub mod model;
+pub mod npy;
 pub mod prompts;
 pub mod qwen4_pipeline;
 pub mod report;
@@ -77,6 +78,17 @@ struct AbliterateArgs {
     /// of the component orthogonal to the benign direction (on by default).
     #[arg(long)]
     no_orthogonalize: bool,
+    /// Qwen4 only: ablate each decoder layer's writers with that layer's own
+    /// direction (the embedding uses layer 0's) instead of one global direction.
+    #[arg(long)]
+    per_layer: bool,
+    /// Qwen4 only: projection strength, W' = W - s * r r^T W (default 1.0).
+    #[arg(long, default_value_t = 1.0)]
+    strength: f32,
+    /// Qwen4 only: skip direction estimation and use these per-layer directions,
+    /// a float32 .npy of shape [num_hidden_layers, hidden_size].
+    #[arg(long)]
+    directions: Option<PathBuf>,
 }
 
 #[derive(Parser, Debug)]
@@ -112,6 +124,12 @@ pub struct AbliterateParams {
     /// Project the refusal direction orthogonal to the benign direction before
     /// ablating (upstream heretic's default "Projected Abliteration").
     pub orthogonalize: bool,
+    /// Qwen4 only: use each layer's own direction for that layer's writers.
+    pub per_layer: bool,
+    /// Qwen4 only: projection strength (1.0 = full projection).
+    pub strength: f32,
+    /// Qwen4 only: precomputed per-layer directions (`[layers, hidden]` .npy).
+    pub directions: Option<PathBuf>,
 }
 
 struct Loaded {
@@ -194,6 +212,11 @@ pub fn abliterate(p: &AbliterateParams, report: &dyn Fn(Event)) -> Result<ablate
     // Qwen4-Exp has its own config/model/readouts/residual-writers.
     if qwen4_pipeline::is_qwen4(&files.config)? {
         return qwen4_pipeline::abliterate_qwen4(files, p, report);
+    }
+    if p.per_layer || p.strength != 1.0 || p.directions.is_some() {
+        anyhow::bail!(
+            "--per-layer, --strength and --directions are only supported for Qwen4 models"
+        );
     }
     let Loaded {
         cfg,
@@ -292,6 +315,9 @@ fn run_abliterate(args: AbliterateArgs) -> Result<()> {
         max_prompts: args.max_prompts,
         dtype: parse_dtype(&args.dtype)?,
         orthogonalize: !args.no_orthogonalize,
+        per_layer: args.per_layer,
+        strength: args.strength,
+        directions: args.directions,
     };
     let out = abliterate(&params, &stderr_reporter)?;
     println!(

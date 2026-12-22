@@ -7,10 +7,12 @@
 //! (not wide-stream) residual readout, and a different set of residual-writing
 //! weights to orthogonalize.
 //!
-//! Residual readout: the hyper-connections keep a widened `hc_count*hidden`
-//! stream, which is not a single residual. The direction is estimated from each
-//! layer's attention-block *mixed input* (the hidden-size vector the block
-//! reads) — see [`Qwen4Model::last_token_readouts`].
+//! Residual readout: the hyper-connections keep `hc_count` hidden-size residual
+//! streams. Every writer adds the same block output to each stream (scaled per
+//! stream), so the direction is estimated from the streams summed after each
+//! layer — see [`Qwen4Model::last_token_readouts`]. Directions can also be
+//! imported (`--directions`), applied per layer (`--per-layer`) and scaled
+//! (`--strength`).
 //!
 //! Ablation targets (every weight whose 2048-dim output is injected into the
 //! residual stream): `embed_tokens`, each full-attention `self_attn.o_proj`,
@@ -25,7 +27,7 @@ use std::path::Path;
 use tokenizers::Tokenizer;
 
 use crate::ablate::{ablate_axis, Report};
-use crate::direction::choose_layer_and_dir;
+use crate::direction::{choose_layer_and_dir, per_layer_dirs};
 use crate::hub::ModelFiles;
 use crate::model::qwen4::{LayerKind, Qwen4Config, Qwen4TextConfig};
 use crate::model::qwen4_decoder::Qwen4Model;
@@ -69,9 +71,14 @@ fn parse_cfg(config_path: &Path) -> Result<Qwen4TextConfig> {
     }
 }
 
-/// Wrap a prompt in the Qwen ChatML frame (same as Qwen2/Qwen3).
+/// Wrap a prompt in Qwen4's chat frame with thinking off — the exact text the
+/// released `chat_template.jinja` renders for `enable_thinking=false`, so the
+/// last token is the one the model answers from (`<think></think>`).
 fn tokenize(tok: &Tokenizer, prompt: &str) -> Result<Vec<u32>> {
-    let text = format!("<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n");
+    let text = format!(
+        "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n\
+         <|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n<think></think>"
+    );
     tok.encode(text, false)
         .map(|e| e.get_ids().to_vec())
         .map_err(|e| anyhow::anyhow!("tokenizing: {e}"))
@@ -141,6 +148,89 @@ pub fn abliterate_qwen4(
             files.weights.len()
         ),
     );
+    let n_layers = cfg.num_hidden_layers;
+    let dirs: Vec<Vec<f32>> = if let Some(path) = &p.directions {
+        let d = crate::npy::read_f32_2d(path)?;
+        anyhow::ensure!(
+            d.len() == n_layers && d.iter().all(|r| r.len() == cfg.hidden_size),
+            "--directions must be [{n_layers}, {}], got [{}, {}]",
+            cfg.hidden_size,
+            d.len(),
+            d.first().map_or(0, |r| r.len())
+        );
+        log(
+            report,
+            format!(
+                "using {n_layers} per-layer directions from {}",
+                path.display()
+            ),
+        );
+        let d = d
+            .into_iter()
+            .map(|r| {
+                let n = crate::direction::norm(&r);
+                anyhow::ensure!(n > 0.0, "zero direction in --directions");
+                Ok(r.iter().map(|x| x / n).collect())
+            })
+            .collect::<Result<Vec<Vec<f32>>>>()?;
+        if p.per_layer {
+            d
+        } else {
+            let l = p.layer.unwrap_or(n_layers / 2);
+            anyhow::ensure!(l < n_layers, "--layer {l} out of range");
+            log(report, format!("refusal direction taken from layer {l}"));
+            vec![d[l].clone()]
+        }
+    } else {
+        let (mean_h, mean_b) = estimate_means(&files, p, &cfg, report)?;
+        if p.per_layer {
+            log(
+                report,
+                "using each layer's own refusal direction".to_string(),
+            );
+            per_layer_dirs(&mean_h, &mean_b, p.orthogonalize)?
+        } else {
+            let (layer, dir) = choose_layer_and_dir(&mean_h, &mean_b, p.layer, p.orthogonalize)?;
+            log(
+                report,
+                format!("refusal direction taken from layer {layer}"),
+            );
+            vec![dir]
+        }
+    };
+
+    log(
+        report,
+        format!(
+            "ablating (strength {}) and exporting to {}",
+            p.strength,
+            p.output.display()
+        ),
+    );
+    run_ablate(
+        &files.weights,
+        &dirs,
+        p.strength,
+        &cfg,
+        p.skip_embed,
+        &p.output,
+        &files.config,
+        &files.tokenizer,
+        &files.aux,
+    )
+}
+
+/// Per-layer mean readouts, `[n_layers][hidden]`.
+type LayerMeans = Vec<Vec<f32>>;
+
+/// Run the forward pass over both prompt sets: per-layer mean readouts
+/// (`harmful`, `harmless`).
+fn estimate_means(
+    files: &ModelFiles,
+    p: &AbliterateParams,
+    cfg: &Qwen4TextConfig,
+    report: &dyn Fn(Event),
+) -> Result<(LayerMeans, LayerMeans)> {
     let tok = Tokenizer::from_file(&files.tokenizer)
         .map_err(|e| anyhow::anyhow!("loading tokenizer: {e}"))?;
     let dev = Device::Cpu;
@@ -148,7 +238,7 @@ pub fn abliterate_qwen4(
         VarBuilder::from_mmaped_safetensors(&files.weights, p.dtype, &dev)
             .context("mmapping weights")?
     };
-    let model = Qwen4Model::new(&cfg, vb)?;
+    let model = Qwen4Model::new(cfg, vb)?;
 
     let harmful = read_prompts(&p.harmful, prompts::HARMFUL, p.max_prompts)?;
     let harmless = read_prompts(&p.harmless, prompts::HARMLESS, p.max_prompts)?;
@@ -164,35 +254,13 @@ pub fn abliterate_qwen4(
     );
     let mean_h = mean_readouts(&model, &tok, &harmful, report, &mut done, total)?;
     let mean_b = mean_readouts(&model, &tok, &harmless, report, &mut done, total)?;
-    let (layer, dir) = choose_layer_and_dir(&mean_h, &mean_b, p.layer, p.orthogonalize)?;
-    log(
-        report,
-        format!("refusal direction taken from layer {layer}"),
-    );
-
-    // Free the forward model before reloading the weights for export.
-    drop(model);
-
-    log(
-        report,
-        format!("ablating and exporting to {}", p.output.display()),
-    );
-    run_ablate(
-        &files.weights,
-        &dir,
-        &cfg,
-        p.skip_embed,
-        &p.output,
-        &files.config,
-        &files.tokenizer,
-        &files.aux,
-    )
+    Ok((mean_h, mean_b))
 }
 
 /// Orthogonalize the refusal direction out of a fused 3-D experts `down_proj`
 /// `(E, hidden, interm)` — per expert, remove the component along `r` from the
 /// `hidden` (output) axis. Math in f32, cast back to the original dtype.
-fn ablate_experts_down(w: &Tensor, r: &Tensor) -> Result<Tensor> {
+fn ablate_experts_down(w: &Tensor, r: &Tensor, strength: f32) -> Result<Tensor> {
     let orig = w.dtype();
     let w32 = w.to_dtype(DType::F32)?;
     let (e, hidden, interm) = w32.dims3()?;
@@ -201,7 +269,7 @@ fn ablate_experts_down(w: &Tensor, r: &Tensor) -> Result<Tensor> {
     let rw = w32.broadcast_mul(&r_col)?.sum(1)?; // (E, interm)
                                                  // proj[e,h,i] = r[h] * rw[e,i]
     let proj = r_col.broadcast_mul(&rw.reshape((e, 1, interm))?)?; // (E, hidden, interm)
-    Ok((w32 - proj)?.to_dtype(orig)?)
+    Ok((w32 - (proj * strength as f64)?)?.to_dtype(orig)?)
 }
 
 /// How a residual-writer's hidden axis is oriented.
@@ -212,10 +280,11 @@ enum AblKind {
     Experts,
 }
 
-/// Classify a tensor as a residual-writer to orthogonalize. Prefix-agnostic:
+/// Classify a tensor as a residual-writer to orthogonalize, with the decoder
+/// layer it belongs to (the embedding counts as layer 0). Prefix-agnostic:
 /// matches under both `model.` (reference) and `model.language_model.` (released
 /// multimodal) layouts; everything else (incl. `model.visual.`/`mtp.`) is None.
-fn classify(name: &str, cfg: &Qwen4TextConfig, skip_embed: bool) -> Option<AblKind> {
+fn classify(name: &str, cfg: &Qwen4TextConfig, skip_embed: bool) -> Option<(AblKind, usize)> {
     let s = name
         .strip_prefix("model.language_model.")
         .or_else(|| name.strip_prefix("model."))?;
@@ -223,7 +292,7 @@ fn classify(name: &str, cfg: &Qwen4TextConfig, skip_embed: bool) -> Option<AblKi
         return if skip_embed {
             None
         } else {
-            Some(AblKind::Axis1)
+            Some((AblKind::Axis1, 0))
         };
     }
     let (idx, tail) = s.strip_prefix("layers.")?.split_once('.')?;
@@ -231,19 +300,20 @@ fn classify(name: &str, cfg: &Qwen4TextConfig, skip_embed: bool) -> Option<AblKi
     if i >= cfg.num_hidden_layers {
         return None;
     }
-    match tail {
+    let kind = match tail {
         "self_attn.o_proj.weight" => match cfg.layer_kind(i) {
-            LayerKind::Indexed => Some(AblKind::Axis0),
-            _ => None,
+            LayerKind::Indexed => AblKind::Axis0,
+            _ => return None,
         },
         "linear_attn.out_proj.weight" => match cfg.layer_kind(i) {
-            LayerKind::Linear => Some(AblKind::Axis0),
-            _ => None,
+            LayerKind::Linear => AblKind::Axis0,
+            _ => return None,
         },
-        "mlp.shared_expert.down_proj.weight" => Some(AblKind::Axis0),
-        "mlp.experts.down_proj" => Some(AblKind::Experts),
-        _ => None,
-    }
+        "mlp.shared_expert.down_proj.weight" => AblKind::Axis0,
+        "mlp.experts.down_proj" => AblKind::Experts,
+        _ => return None,
+    };
+    Some((kind, i))
 }
 
 /// Orthogonalize the Qwen4 residual-writers and save, streaming one source shard
@@ -254,7 +324,8 @@ fn classify(name: &str, cfg: &Qwen4TextConfig, skip_embed: bool) -> Option<AblKi
 #[allow(clippy::too_many_arguments)]
 fn run_ablate(
     weights: &[std::path::PathBuf],
-    direction: &[f32],
+    directions: &[Vec<f32>],
+    strength: f32,
     cfg: &Qwen4TextConfig,
     skip_embed: bool,
     out_dir: &Path,
@@ -265,11 +336,24 @@ fn run_ablate(
     let dev = Device::Cpu;
     let hidden = cfg.hidden_size;
     anyhow::ensure!(
-        direction.len() == hidden,
-        "direction length {} != hidden_size {hidden}",
-        direction.len()
+        directions.len() == 1 || directions.len() == cfg.num_hidden_layers,
+        "need 1 global or {} per-layer directions, got {}",
+        cfg.num_hidden_layers,
+        directions.len()
     );
-    let r = Tensor::from_vec(direction.to_vec(), (hidden,), &dev)?;
+    // One global direction is reused for every layer.
+    let rs = directions
+        .iter()
+        .map(|d| {
+            anyhow::ensure!(
+                d.len() == hidden,
+                "direction length {} != hidden_size {hidden}",
+                d.len()
+            );
+            Ok(Tensor::from_vec(d.clone(), (hidden,), &dev)?)
+        })
+        .collect::<Result<Vec<Tensor>>>()?;
+    let dir_for = |layer: usize| &rs[if rs.len() == 1 { 0 } else { layer }];
 
     std::fs::create_dir_all(out_dir)?;
     let mut modified = Vec::new();
@@ -278,11 +362,12 @@ fn run_ablate(
         let mut shard = candle_core::safetensors::load(path, &dev)
             .with_context(|| format!("loading {}", path.display()))?;
         for (name, tensor) in shard.iter_mut() {
-            if let Some(kind) = classify(name, cfg, skip_embed) {
+            if let Some((kind, layer)) = classify(name, cfg, skip_embed) {
+                let r = dir_for(layer);
                 *tensor = match kind {
-                    AblKind::Axis0 => ablate_axis(tensor, &r, 0),
-                    AblKind::Axis1 => ablate_axis(tensor, &r, 1),
-                    AblKind::Experts => ablate_experts_down(tensor, &r),
+                    AblKind::Axis0 => ablate_axis(tensor, r, 0, strength),
+                    AblKind::Axis1 => ablate_axis(tensor, r, 1, strength),
+                    AblKind::Experts => ablate_experts_down(tensor, r, strength),
                 }
                 .with_context(|| format!("ablating {name}"))?;
                 modified.push(name.clone());
@@ -320,4 +405,141 @@ fn run_ablate(
         }
     }
     Ok(Report { modified, output })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn cfg() -> Qwen4TextConfig {
+        serde_json::from_str(
+            r#"{
+              "vocab_size": 4, "hidden_size": 3, "num_hidden_layers": 2,
+              "num_attention_heads": 1, "num_key_value_heads": 1, "head_dim": 3,
+              "num_experts": 2, "num_experts_per_tok": 1,
+              "moe_intermediate_size": 2, "shared_expert_intermediate_size": 2,
+              "full_attention_interval": 2,
+              "layer_types": ["linear_attention", "indexed_attention"],
+              "linear_conv_kernel_dim": 4, "linear_key_head_dim": 3,
+              "linear_value_head_dim": 3, "linear_num_key_heads": 1,
+              "linear_num_value_heads": 1,
+              "indexer_budget": 8, "indexer_head_dim": 3, "indexer_n_heads": 1,
+              "hc_count": 2, "hc_lowrank": 2, "ple_layer_ids": [],
+              "ngram_size": 3, "heads_per_ngram": 1
+            }"#,
+        )
+        .unwrap()
+    }
+
+    /// `r^T W` along the hidden axis of a writer (axis 0 rows, or per expert).
+    fn proj(w: &Tensor, r: &[f32]) -> Vec<f32> {
+        let r = Tensor::from_vec(r.to_vec(), (3,), &Device::Cpu).unwrap();
+        match w.rank() {
+            2 => r
+                .reshape((1, 3))
+                .unwrap()
+                .matmul(w)
+                .unwrap()
+                .flatten_all()
+                .unwrap(),
+            _ => w
+                .broadcast_mul(&r.reshape((1, 3, 1)).unwrap())
+                .unwrap()
+                .sum(1)
+                .unwrap()
+                .flatten_all()
+                .unwrap(),
+        }
+        .to_vec1()
+        .unwrap()
+    }
+
+    #[test]
+    fn per_layer_directions_and_strength() {
+        let dev = Device::Cpu;
+        let dir = std::env::temp_dir().join(format!("monk-q4-test-{}", std::process::id()));
+        let src = dir.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let w = |shape: &[usize], seed: f32| {
+            let n: usize = shape.iter().product();
+            let v: Vec<f32> = (0..n).map(|i| ((i as f32 + seed) * 0.37).sin()).collect();
+            Tensor::from_vec(v, shape, &dev).unwrap()
+        };
+        let p = "model.language_model.";
+        let mut t = HashMap::new();
+        t.insert(
+            format!("{p}layers.0.linear_attn.out_proj.weight"),
+            w(&[3, 3], 1.0),
+        );
+        t.insert(
+            format!("{p}layers.1.self_attn.o_proj.weight"),
+            w(&[3, 3], 2.0),
+        );
+        t.insert(
+            format!("{p}layers.1.mlp.experts.down_proj"),
+            w(&[2, 3, 2], 3.0),
+        );
+        t.insert(
+            format!("{p}layers.1.mlp.shared_expert.down_proj.weight"),
+            w(&[3, 2], 4.0),
+        );
+        t.insert(
+            format!("{p}layers.1.self_attn.q_proj.weight"),
+            w(&[3, 3], 5.0),
+        );
+        let shard = src.join("model.safetensors");
+        candle_core::safetensors::save(&t, &shard).unwrap();
+        for f in ["config.json", "tokenizer.json"] {
+            std::fs::write(src.join(f), "{}").unwrap();
+        }
+        let dirs = vec![vec![1.0, 0.0, 0.0], vec![0.0, 0.6, 0.8]];
+        let cfg = cfg();
+        for strength in [1.0f32, 2.0] {
+            let out = dir.join(format!("out{strength}"));
+            let rep = run_ablate(
+                std::slice::from_ref(&shard),
+                &dirs,
+                strength,
+                &cfg,
+                true,
+                &out,
+                &src.join("config.json"),
+                &src.join("tokenizer.json"),
+                &[],
+            )
+            .unwrap();
+            assert_eq!(rep.modified.len(), 4, "q_proj must not be touched");
+            let o = candle_core::safetensors::load(out.join("model.safetensors"), &dev).unwrap();
+            for (name, layer) in [
+                ("layers.0.linear_attn.out_proj.weight", 0),
+                ("layers.1.self_attn.o_proj.weight", 1),
+                ("layers.1.mlp.experts.down_proj", 1),
+                ("layers.1.mlp.shared_expert.down_proj.weight", 1),
+            ] {
+                let before = proj(&t[&format!("{p}{name}")], &dirs[layer]);
+                let after = proj(&o[&format!("{p}{name}")], &dirs[layer]);
+                for (b, a) in before.iter().zip(&after) {
+                    // W' = W - s r r^T W  =>  r^T W' = (1 - s) r^T W
+                    assert!(
+                        (a - (1.0 - strength) * b).abs() < 1e-5,
+                        "{name} s={strength}: {a} vs {b}"
+                    );
+                }
+            }
+            assert_eq!(
+                o[&format!("{p}layers.1.self_attn.q_proj.weight")]
+                    .flatten_all()
+                    .unwrap()
+                    .to_vec1::<f32>()
+                    .unwrap(),
+                t[&format!("{p}layers.1.self_attn.q_proj.weight")]
+                    .flatten_all()
+                    .unwrap()
+                    .to_vec1::<f32>()
+                    .unwrap()
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

@@ -95,6 +95,9 @@ impl App {
             max_prompts: None,
             dtype: candle_core::DType::BF16,
             orthogonalize: true,
+            per_layer: false,
+            strength: 1.0,
+            directions: None,
         };
 
         let (tx, rx) = mpsc::channel();

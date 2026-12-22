@@ -75,11 +75,16 @@ The forward pass is **numerically validated** against HF `Qwen4MoeTextModel`:
 load identical weights into both and every tensor — tiled embedding, all
 DeltaNet/PLE/MoE/hyper-connection/attention layers, the final mixer — matches to
 `<6e-8` (f32 noise). `monk abliterate` runs the full pipeline on a qwen4_moe
-model: because the residual stream is wide (`hc_count·hidden`) rather than a
-single vector, the refusal direction is estimated in hidden-space from each
-layer's attention-block input and orthogonalized out of every hidden-size
-residual-writer (embedding, `o_proj`/`out_proj`, shared + routed expert
-`down_proj`). Verified end-to-end on a tiny transformers-built checkpoint
+model: the hyper-connections keep `hc_count` hidden-size residual streams, and
+every writer adds the same block output to each of them, so the refusal
+direction is estimated from the streams **summed** after each layer (at the
+last token of the thinking-off chat frame) and orthogonalized out of every
+hidden-size residual-writer (embedding, `o_proj`/`out_proj`, shared + routed
+expert `down_proj`). Do not read it from the attention block's *mixed input*:
+the mixer applies a per-feature gain and sigmoid gate before averaging the
+streams, so a direction taken there barely moves refusals (measured on the real
+35B: 97 → 90 of 100 refused, vs 97 → 4 with residual-stream directions,
+`--per-layer --strength 2`). Verified end-to-end on a tiny transformers-built checkpoint
 (direction estimated, writers orthogonalized, export reloads and forwards finite
 values).
 
@@ -122,6 +127,9 @@ Esc quits.
 | `--max-prompts <n>` | cap prompts per set |
 | `--dtype <bf16\|f32>` | forward-pass precision (default `bf16`; `f32` doubles RAM) |
 | `--no-orthogonalize` | ablate the raw refusal direction (disable Projected Abliteration) |
+| `--per-layer` | Qwen4: ablate each layer's writers with that layer's own direction |
+| `--strength <s>` | Qwen4: projection strength, `W' = W − s·r rᵀW` (default 1) |
+| `--directions <file.npy>` | Qwen4: use precomputed per-layer directions (`float32 [layers, hidden]`) and skip the forward pass — see [`tools/qwen4-capture`](tools/qwen4-capture) |
 
 The output directory gets a merged `model.safetensors` plus the original
 `config.json`, `tokenizer.json`, and tokenizer/generation aux files, ready to

@@ -173,9 +173,41 @@ pub(crate) fn choose_layer_and_dir(
     Ok((chosen, dir))
 }
 
+/// One unit refusal direction per layer (`mean_h[l] - mean_b[l]`, normalized,
+/// and projected orthogonal to that layer's benign mean if `orthogonalize`).
+pub(crate) fn per_layer_dirs(
+    mean_h: &[Vec<f32>],
+    mean_b: &[Vec<f32>],
+    orthogonalize: bool,
+) -> Result<Vec<Vec<f32>>> {
+    mean_h
+        .iter()
+        .zip(mean_b)
+        .enumerate()
+        .map(|(l, (h, b))| {
+            let d: Vec<f32> = h.iter().zip(b).map(|(x, y)| x - y).collect();
+            let n = norm(&d);
+            if n == 0.0 {
+                bail!("refusal direction is zero at layer {l} — the prompt sets produced no separation");
+            }
+            let d: Vec<f32> = d.iter().map(|x| x / n).collect();
+            Ok(if orthogonalize { project_out(&d, b) } else { d })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::project_out;
+    use super::{per_layer_dirs, project_out};
+
+    #[test]
+    fn per_layer_dirs_are_unit_and_per_layer() {
+        let h = vec![vec![2.0, 0.0], vec![0.0, 3.0]];
+        let b = vec![vec![0.0, 0.0], vec![0.0, 0.0]];
+        let d = per_layer_dirs(&h, &b, false).unwrap();
+        assert_eq!(d, vec![vec![1.0, 0.0], vec![0.0, 1.0]]);
+        assert!(per_layer_dirs(&b, &b, false).is_err());
+    }
 
     #[test]
     fn project_out_removes_the_good_component() {
