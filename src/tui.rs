@@ -95,6 +95,7 @@ impl App {
             max_prompts: None,
             dtype: candle_core::DType::BF16,
             orthogonalize: true,
+            thinking: true,
             per_layer: false,
             strength: 1.0,
             directions: None,

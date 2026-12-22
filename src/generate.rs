@@ -19,7 +19,7 @@ pub fn generate(
     eos: &[u32],
 ) -> Result<String> {
     let mut ids: Vec<u32> = tok
-        .encode(template(arch, prompt), false)
+        .encode(template(arch, prompt, true), false)
         .map_err(|e| anyhow!("tokenizing: {e}"))?
         .get_ids()
         .to_vec();

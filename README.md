@@ -127,18 +127,34 @@ Esc quits.
 | `--max-prompts <n>` | cap prompts per set |
 | `--dtype <bf16\|f32>` | forward-pass precision (default `bf16`; `f32` doubles RAM) |
 | `--no-orthogonalize` | ablate the raw refusal direction (disable Projected Abliteration) |
-| `--per-layer` | Qwen4: ablate each layer's writers with that layer's own direction |
-| `--strength <s>` | Qwen4: projection strength, `W' = W − s·r rᵀW` (default 1) |
+| `--per-layer` | ablate each layer's writers with that layer's own direction |
+| `--strength <s>` | projection strength, `W' = W − s·r rᵀW` (default 1; >1 over-removes) |
+| `--no-thinking` | Qwen3: estimate in the thinking-**off** frame (ChatML + an empty `<think></think>`) instead of the thinking-on frame its template defaults to |
 | `--directions <file.npy>` | Qwen4: use precomputed per-layer directions (`float32 [layers, hidden]`) and skip the forward pass — see [`tools/qwen4-capture`](tools/qwen4-capture) |
 
-The output directory gets a merged `model.safetensors` plus the original
-`config.json`, `tokenizer.json`, and tokenizer/generation aux files, ready to
-load with transformers, llama.cpp (after GGUF conversion), etc.
+Estimate the direction in the frame the model is actually served in. The frames
+differ — Qwen3's own template renders thinking-off as the ChatML frame plus an
+empty think block — and the frame is not a detail: on Qwen4, directions read in a
+plain ChatML frame left 90 of 100 refusals standing where the thinking-off frame
+left 5. `--no-thinking` picks the other Qwen3 frame; Qwen4 always uses its own
+thinking-off frame, and Llama has no thinking mode.
+
+Measuring the result is its own problem — refusal rate alone cannot tell you
+whether you removed refusal or damaged the model. [`tools/refusal-eval`](tools/refusal-eval)
+has the harness: refusal, over-refusal (XSTest), and a forced-choice MMLU control.
+
+The output directory mirrors the input's layout — a sharded checkpoint keeps its
+shard names and `model.safetensors.index.json`, a single file is written back as
+one (re-sharded past 5 GB) — plus the original `config.json`, `tokenizer.json`,
+and tokenizer/generation aux files, ready to load with transformers, llama.cpp
+(after GGUF conversion), etc.
 
 Runs on **CPU**. The forward pass defaults to bf16, and the forward model is
-freed before the export step loads the weights again, so peak memory is roughly
-one copy of the model — a dense ~4B abliterates in ~8 GB of RAM. Pass
-`--dtype f32` for a higher-precision direction estimate at double the RAM.
+freed before the export step loads the weights again. A sharded checkpoint is
+then ablated and written one shard at a time, so peak memory is one shard rather
+than the whole model: a dense ~4B abliterates in ~8 GB of RAM, and a 100 GB
+checkpoint needs nowhere near 100 GB. Pass `--dtype f32` for a higher-precision
+direction estimate at double the RAM.
 
 ## How it works
 

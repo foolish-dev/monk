@@ -78,17 +78,24 @@ struct AbliterateArgs {
     /// of the component orthogonal to the benign direction (on by default).
     #[arg(long)]
     no_orthogonalize: bool,
-    /// Qwen4 only: ablate each decoder layer's writers with that layer's own
-    /// direction (the embedding uses layer 0's) instead of one global direction.
+    /// Ablate each decoder layer's writers with that layer's own direction (the
+    /// embedding uses layer 0's) instead of one global direction.
     #[arg(long)]
     per_layer: bool,
-    /// Qwen4 only: projection strength, W' = W - s * r r^T W (default 1.0).
+    /// Projection strength, W' = W - s * r r^T W (default 1.0; >1 over-removes).
     #[arg(long, default_value_t = 1.0)]
     strength: f32,
     /// Qwen4 only: skip direction estimation and use these per-layer directions,
     /// a float32 .npy of shape [num_hidden_layers, hidden_size].
     #[arg(long)]
     directions: Option<PathBuf>,
+    /// Read directions in the model's thinking-OFF frame (Qwen3: the ChatML
+    /// frame plus an empty `<think></think>`), instead of the thinking-on frame
+    /// its template defaults to. Estimate in the frame the model is served in:
+    /// on Qwen4 the wrong frame left 90 of 100 refusals standing instead of 5.
+    /// Qwen4 always uses its thinking-off frame; Llama has no thinking mode.
+    #[arg(long)]
+    no_thinking: bool,
 }
 
 #[derive(Parser, Debug)]
@@ -124,12 +131,15 @@ pub struct AbliterateParams {
     /// Project the refusal direction orthogonal to the benign direction before
     /// ablating (upstream heretic's default "Projected Abliteration").
     pub orthogonalize: bool,
-    /// Qwen4 only: use each layer's own direction for that layer's writers.
+    /// Use each layer's own direction for that layer's writers.
     pub per_layer: bool,
-    /// Qwen4 only: projection strength (1.0 = full projection).
+    /// Projection strength (1.0 = full projection).
     pub strength: f32,
     /// Qwen4 only: precomputed per-layer directions (`[layers, hidden]` .npy).
     pub directions: Option<PathBuf>,
+    /// Estimate in the model's thinking-on frame (Qwen3 only; see
+    /// `direction::template`). True keeps Qwen3's own template default.
+    pub thinking: bool,
 }
 
 struct Loaded {
@@ -213,11 +223,6 @@ pub fn abliterate(p: &AbliterateParams, report: &dyn Fn(Event)) -> Result<ablate
     if qwen4_pipeline::is_qwen4(&files.config)? {
         return qwen4_pipeline::abliterate_qwen4(files, p, report);
     }
-    if p.per_layer || p.strength != 1.0 || p.directions.is_some() {
-        anyhow::bail!(
-            "--per-layer, --strength and --directions are only supported for Qwen4 models"
-        );
-    }
     let Loaded {
         cfg,
         arch,
@@ -239,20 +244,20 @@ pub fn abliterate(p: &AbliterateParams, report: &dyn Fn(Event)) -> Result<ablate
             harmless.len()
         ),
     );
-    let (layer, dir) = direction::estimate(
-        &model,
-        &tokenizer,
-        arch,
-        &harmful,
-        &harmless,
-        p.layer,
-        p.orthogonalize,
-        report,
+    let (mean_h, mean_b) = direction::estimate(
+        &model, &tokenizer, arch, &harmful, &harmless, p.thinking, report,
     )?;
-    log(
-        report,
-        format!("refusal direction taken from layer {layer}"),
-    );
+    let (dirs, from) = if p.per_layer {
+        (
+            direction::per_layer_dirs(&mean_h, &mean_b, p.orthogonalize)?,
+            "every layer".to_string(),
+        )
+    } else {
+        let (layer, dir) =
+            direction::choose_layer_and_dir(&mean_h, &mean_b, p.layer, p.orthogonalize)?;
+        (vec![dir], format!("layer {layer}"))
+    };
+    log(report, format!("refusal direction taken from {from}"));
 
     // Free the forward model (the big RAM user) before loading the weights
     // again for the export — keeps peak memory at one model, not two.
@@ -265,7 +270,8 @@ pub fn abliterate(p: &AbliterateParams, report: &dyn Fn(Event)) -> Result<ablate
     );
     let out = ablate::run(
         &weights,
-        &dir,
+        &dirs,
+        p.strength,
         &cfg,
         p.skip_embed,
         &p.output,
@@ -276,7 +282,7 @@ pub fn abliterate(p: &AbliterateParams, report: &dyn Fn(Event)) -> Result<ablate
     log(
         report,
         format!(
-            "done — {} tensors abliterated (layer {layer}); wrote {}",
+            "done — {} tensors abliterated ({from}); wrote {}",
             out.modified.len(),
             out.output.display()
         ),
@@ -315,6 +321,7 @@ fn run_abliterate(args: AbliterateArgs) -> Result<()> {
         max_prompts: args.max_prompts,
         dtype: parse_dtype(&args.dtype)?,
         orthogonalize: !args.no_orthogonalize,
+        thinking: !args.no_thinking,
         per_layer: args.per_layer,
         strength: args.strength,
         directions: args.directions,

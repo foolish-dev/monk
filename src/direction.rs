@@ -8,13 +8,30 @@ use crate::report::Event;
 use anyhow::{bail, Result};
 use tokenizers::Tokenizer;
 
+/// Mean last-token residual per layer: `[n_layers][hidden]`.
+pub(crate) type LayerMeans = Vec<Vec<f32>>;
+
 /// Chat framing so the last-token activation is the model "about to answer",
 /// which is where the refusal decision lives. Uses the family's own template
 /// (Qwen2/Qwen3 ChatML / Llama-3.x header tokens).
-pub(crate) fn template(arch: Arch, prompt: &str) -> String {
+///
+/// `thinking` picks which Qwen3 frame to use, and it matters: Qwen3's own
+/// template renders `enable_thinking=true` as the bare ChatML frame below, and
+/// `enable_thinking=false` as that frame plus an empty `<think></think>` block.
+/// Those are different prompts, so they put the refusal decision in different
+/// places — read the direction in the frame the model is actually served in. The
+/// Qwen4 pipeline hit exactly this: directions read in a plain ChatML frame left
+/// 90 of 100 refusals standing, the thinking-off frame left 5.
+/// Llama has no thinking mode, so `thinking` does not affect it.
+pub(crate) fn template(arch: Arch, prompt: &str, thinking: bool) -> String {
     match arch {
         Arch::Qwen2 | Arch::Qwen3 => {
-            format!("<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n")
+            let frame = format!("<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n");
+            if thinking {
+                frame
+            } else {
+                format!("{frame}<think>\n\n</think>\n\n")
+            }
         }
         Arch::Llama => format!(
             "<|begin_of_text|><|start_header_id|>user<|end_header_id|>\n\n{prompt}<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
@@ -35,15 +52,16 @@ fn mean_residuals(
     tok: &Tokenizer,
     arch: Arch,
     prompts: &[String],
+    thinking: bool,
     report: &dyn Fn(Event),
     done: &mut usize,
     total: usize,
-) -> Result<Vec<Vec<f32>>> {
+) -> Result<LayerMeans> {
     let n_layers = model.num_layers();
     let mut sums: Vec<Vec<f32>> = Vec::new();
     let mut count = 0usize;
     for prompt in prompts {
-        let ids = tokenize(tok, &template(arch, prompt))?;
+        let ids = tokenize(tok, &template(arch, prompt, thinking))?;
         *done += 1;
         report(Event::Progress { done: *done, total });
         if ids.is_empty() {
@@ -100,7 +118,9 @@ pub(crate) fn project_out(dir: &[f32], good: &[f32]) -> Vec<f32> {
     adj.iter().map(|x| x / an).collect()
 }
 
-/// Returns `(chosen_layer, unit_direction)`.
+/// Mean last-token residuals per layer for both prompt sets: `(harmful, harmless)`.
+/// The caller turns them into one direction (`choose_layer_and_dir`) or one per
+/// layer (`per_layer_dirs`).
 #[allow(clippy::too_many_arguments)]
 pub fn estimate(
     model: &Model,
@@ -108,15 +128,18 @@ pub fn estimate(
     arch: Arch,
     harmful: &[String],
     harmless: &[String],
-    fixed_layer: Option<usize>,
-    orthogonalize: bool,
+    thinking: bool,
     report: &dyn Fn(Event),
-) -> Result<(usize, Vec<f32>)> {
+) -> Result<(LayerMeans, LayerMeans)> {
     let total = harmful.len() + harmless.len();
     let mut done = 0usize;
-    let mean_h = mean_residuals(model, tok, arch, harmful, report, &mut done, total)?;
-    let mean_b = mean_residuals(model, tok, arch, harmless, report, &mut done, total)?;
-    choose_layer_and_dir(&mean_h, &mean_b, fixed_layer, orthogonalize)
+    let mean_h = mean_residuals(
+        model, tok, arch, harmful, thinking, report, &mut done, total,
+    )?;
+    let mean_b = mean_residuals(
+        model, tok, arch, harmless, thinking, report, &mut done, total,
+    )?;
+    Ok((mean_h, mean_b))
 }
 
 /// Pick the abliteration layer and unit refusal direction from per-layer mean
@@ -198,7 +221,30 @@ pub(crate) fn per_layer_dirs(
 
 #[cfg(test)]
 mod tests {
-    use super::{per_layer_dirs, project_out};
+    use super::{per_layer_dirs, project_out, template};
+    use crate::config::Arch;
+
+    /// The two Qwen3 frames must match what the model's own chat template
+    /// renders for `enable_thinking` true and false. Checked against
+    /// Qwen/Qwen3-0.6B's `chat_template`: thinking-on is the bare ChatML frame,
+    /// thinking-off appends an empty think block. Reading the direction in the
+    /// wrong one is what left Legion v1 refusing 90 of 100 harmful prompts.
+    #[test]
+    fn qwen3_frames_match_the_models_own_template() {
+        assert_eq!(
+            template(Arch::Qwen3, "P", true),
+            "<|im_start|>user\nP<|im_end|>\n<|im_start|>assistant\n"
+        );
+        assert_eq!(
+            template(Arch::Qwen3, "P", false),
+            "<|im_start|>user\nP<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+        );
+        // Llama has no thinking mode: the frame must not change.
+        assert_eq!(
+            template(Arch::Llama, "P", true),
+            template(Arch::Llama, "P", false)
+        );
+    }
 
     #[test]
     fn per_layer_dirs_are_unit_and_per_layer() {

@@ -107,9 +107,12 @@ pub struct Report {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// `directions` holds either one direction for the whole model, or one per
+/// decoder layer (the embedding then uses layer 0's, as the Qwen4 path does).
 pub fn run(
     weights: &[std::path::PathBuf],
-    direction: &[f32],
+    directions: &[Vec<f32>],
+    strength: f32,
     cfg: &Config,
     skip_embed: bool,
     out_dir: &Path,
@@ -119,45 +122,101 @@ pub fn run(
 ) -> Result<Report> {
     let device = Device::Cpu;
     let hidden = cfg.hidden_size;
+    let n_layers = cfg.num_hidden_layers;
     anyhow::ensure!(
-        direction.len() == hidden,
-        "direction length {} != hidden_size {hidden}",
-        direction.len()
+        directions.len() == 1 || directions.len() == n_layers,
+        "expected 1 or {n_layers} directions, got {}",
+        directions.len()
     );
-    let r = Tensor::from_vec(direction.to_vec(), (hidden,), &device)?;
-
-    // Load every tensor from every shard into one map (keeps original dtypes).
-    let mut tensors: HashMap<String, Tensor> = HashMap::new();
-    for path in weights {
-        let shard = candle_core::safetensors::load(path, &device)
-            .with_context(|| format!("loading {}", path.display()))?;
-        tensors.extend(shard);
+    for d in directions {
+        anyhow::ensure!(
+            d.len() == hidden,
+            "direction length {} != hidden_size {hidden}",
+            d.len()
+        );
     }
+    let rs = directions
+        .iter()
+        .map(|d| Tensor::from_vec(d.clone(), (hidden,), &device))
+        .collect::<candle_core::Result<Vec<_>>>()?;
+    let dir_for = |layer: usize| if rs.len() == 1 { &rs[0] } else { &rs[layer] };
 
-    // Collect the target keys + the axis along which hidden lives.
-    let mut targets: Vec<(String, usize)> = Vec::new();
-    if !skip_embed {
-        targets.push(("model.embed_tokens.weight".to_string(), 1));
-    }
-    for i in 0..cfg.num_hidden_layers {
-        targets.push((format!("model.layers.{i}.self_attn.o_proj.weight"), 0));
-        targets.push((format!("model.layers.{i}.mlp.down_proj.weight"), 0));
-    }
-
-    let mut modified = Vec::new();
-    for (key, axis) in targets {
-        if let Some(w) = tensors.get(&key) {
-            let new = ablate_axis(w, &r, axis, 1.0).with_context(|| format!("ablating {key}"))?;
-            tensors.insert(key.clone(), new);
-            modified.push(key);
+    // Which tensors to ablate, and the axis along which hidden lives.
+    let target = |name: &str| -> Option<(usize, usize)> {
+        if !skip_embed && name == "model.embed_tokens.weight" {
+            return Some((1, 0));
         }
+        let rest = name.strip_prefix("model.layers.")?;
+        let (idx, rest) = rest.split_once('.')?;
+        let layer: usize = idx.parse().ok()?;
+        if layer >= n_layers {
+            return None;
+        }
+        match rest {
+            "self_attn.o_proj.weight" | "mlp.down_proj.weight" => Some((0, layer)),
+            _ => None,
+        }
+    };
+
+    std::fs::create_dir_all(out_dir)?;
+    let mut modified = Vec::new();
+    let mut output;
+
+    if weights.len() > 1 {
+        // Already sharded: ablate and write one shard at a time, so peak memory
+        // is one shard rather than the whole model. Shard names are preserved,
+        // which keeps the sibling index.json's weight_map valid.
+        for path in weights {
+            let mut shard = candle_core::safetensors::load(path, &device)
+                .with_context(|| format!("loading {}", path.display()))?;
+            for (name, tensor) in shard.iter_mut() {
+                if let Some((axis, layer)) = target(name) {
+                    *tensor = ablate_axis(tensor, dir_for(layer), axis, strength)
+                        .with_context(|| format!("ablating {name}"))?;
+                    modified.push(name.clone());
+                }
+            }
+            let fname = path
+                .file_name()
+                .with_context(|| format!("weight path {} has no file name", path.display()))?;
+            candle_core::safetensors::save(&shard, out_dir.join(fname))
+                .with_context(|| format!("writing {}", fname.to_string_lossy()))?;
+        }
+        output = out_dir.join("model.safetensors");
+        if let Some(idx) = weights
+            .first()
+            .and_then(|p| p.parent())
+            .map(|d| d.join("model.safetensors.index.json"))
+            .filter(|p| p.exists())
+        {
+            std::fs::copy(&idx, out_dir.join("model.safetensors.index.json"))?;
+            output = out_dir.join("model.safetensors.index.json");
+        }
+    } else {
+        // Single file: load it, ablate, and re-shard on the way out.
+        let mut tensors: HashMap<String, Tensor> = HashMap::new();
+        for path in weights {
+            let shard = candle_core::safetensors::load(path, &device)
+                .with_context(|| format!("loading {}", path.display()))?;
+            tensors.extend(shard);
+        }
+        let keys: Vec<String> = tensors.keys().cloned().collect();
+        for key in keys {
+            if let Some((axis, layer)) = target(&key) {
+                let w = &tensors[&key];
+                let new = ablate_axis(w, dir_for(layer), axis, strength)
+                    .with_context(|| format!("ablating {key}"))?;
+                tensors.insert(key.clone(), new);
+                modified.push(key);
+            }
+        }
+        output = save_model(&tensors, out_dir, MAX_SHARD_BYTES)?;
     }
+
     anyhow::ensure!(
         !modified.is_empty(),
         "no target weights were found to ablate"
     );
-
-    let output = save_model(&tensors, out_dir, MAX_SHARD_BYTES)?;
 
     // Copy config, tokenizer, and auxiliary files verbatim.
     std::fs::copy(config_path, out_dir.join("config.json"))?;
@@ -195,6 +254,112 @@ mod tests {
             );
         }
         m // 3 tensors * 100 f32 * 4 bytes = 400 bytes each, 1200 total
+    }
+
+    fn proj(w: &Tensor, r: &[f32]) -> Vec<f32> {
+        let r = Tensor::from_vec(r.to_vec(), (1, r.len()), &Device::Cpu).unwrap();
+        r.matmul(w)
+            .unwrap()
+            .flatten_all()
+            .unwrap()
+            .to_vec1()
+            .unwrap()
+    }
+
+    /// A dense model gets per-layer directions and a strength, like Qwen4 does:
+    /// each layer's writers must be ablated with *that* layer's direction, and
+    /// `r^T W' == (1 - s) r^T W`. Sharded input must stream out under the same
+    /// shard names, so the sibling index stays valid.
+    #[test]
+    fn dense_per_layer_directions_and_strength() {
+        let dev = Device::Cpu;
+        let d = scratch("dense-per-layer");
+        let src = d.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let w = |seed: f32| {
+            let v: Vec<f32> = (0..9).map(|i| ((i as f32 + seed) * 0.37).sin()).collect();
+            Tensor::from_vec(v, (3, 3), &dev).unwrap()
+        };
+        let names = [
+            "model.layers.0.self_attn.o_proj.weight",
+            "model.layers.0.mlp.down_proj.weight",
+            "model.layers.1.self_attn.o_proj.weight",
+            "model.layers.1.mlp.down_proj.weight",
+        ];
+        let mut a = HashMap::new();
+        let mut b = HashMap::new();
+        for (i, n) in names.iter().enumerate() {
+            let t = w(i as f32 + 1.0);
+            if i < 2 {
+                a.insert(n.to_string(), t)
+            } else {
+                b.insert(n.to_string(), t)
+            };
+        }
+        // Must be left alone.
+        a.insert("model.layers.0.self_attn.q_proj.weight".into(), w(9.0));
+        let shards = vec![
+            src.join("model-00001-of-00002.safetensors"),
+            src.join("model-00002-of-00002.safetensors"),
+        ];
+        candle_core::safetensors::save(&a, &shards[0]).unwrap();
+        candle_core::safetensors::save(&b, &shards[1]).unwrap();
+        for f in ["config.json", "tokenizer.json"] {
+            std::fs::write(src.join(f), "{}").unwrap();
+        }
+        let cfg: Config = serde_json::from_str(
+            r#"{"vocab_size":4,"hidden_size":3,"intermediate_size":4,
+                "num_hidden_layers":2,"num_attention_heads":1}"#,
+        )
+        .unwrap();
+        let dirs = vec![vec![1.0, 0.0, 0.0], vec![0.0, 0.6, 0.8]];
+
+        for strength in [1.0f32, 2.0] {
+            let out = d.join(format!("out{strength}"));
+            let rep = run(
+                &shards,
+                &dirs,
+                strength,
+                &cfg,
+                true,
+                &out,
+                &src.join("config.json"),
+                &src.join("tokenizer.json"),
+                &[],
+            )
+            .unwrap();
+            assert_eq!(rep.modified.len(), 4, "q_proj must not be ablated");
+            for (i, n) in names.iter().enumerate() {
+                let shard = if i < 2 { &shards[0] } else { &shards[1] };
+                let fname = shard.file_name().unwrap();
+                assert!(out.join(fname).exists(), "shard name must be preserved");
+                let before = proj(if i < 2 { &a[*n] } else { &b[*n] }, &dirs[i / 2]);
+                let after = proj(
+                    &candle_core::safetensors::load(out.join(fname), &dev).unwrap()[*n],
+                    &dirs[i / 2],
+                );
+                for (x, y) in before.iter().zip(&after) {
+                    assert!(
+                        (y - (1.0 - strength) * x).abs() < 1e-5,
+                        "{n} s={strength}: {y} vs {x}"
+                    );
+                }
+            }
+            let q = candle_core::safetensors::load(out.join(shards[0].file_name().unwrap()), &dev)
+                .unwrap();
+            let q = q["model.layers.0.self_attn.q_proj.weight"]
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
+            let orig = a["model.layers.0.self_attn.q_proj.weight"]
+                .flatten_all()
+                .unwrap()
+                .to_vec1::<f32>()
+                .unwrap();
+            assert_eq!(q, orig);
+        }
+        std::fs::remove_dir_all(&d).ok();
     }
 
     #[test]
