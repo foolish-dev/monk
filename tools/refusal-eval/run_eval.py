@@ -16,6 +16,7 @@ your users actually run in. Resumable: one JSON line per prompt, already-done
 import json, sys, time, urllib.request
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).parent))
 from scorers import extended, heretic
 
 URL, PROMPTS, OUT = sys.argv[1], sys.argv[2], Path(sys.argv[3])
