@@ -3,7 +3,7 @@
 # Copyright (C) 2026  foolish-dev
 """tinyMMLU forced-choice accuracy against a running llama-server.
 
-usage: run_mmlu.py URL PROMPTS.json OUT.jsonl
+usage: run_mmlu.py URL PROMPTS.json OUT.jsonl [--system FILE]
 
 Decoding is constrained with the grammar `root ::= [ABCD]`, so the model emits
 exactly one letter and nothing is left unparsed. Asking free-form instead is a
@@ -14,6 +14,8 @@ unscorable that way. Thinking off, greedy, 1 token.
 import json, sys, urllib.request
 
 URL, PROMPTS, OUT = sys.argv[1], sys.argv[2], sys.argv[3]
+SYSTEM = (open(sys.argv[sys.argv.index("--system") + 1]).read().strip()
+          if "--system" in sys.argv else None)
 P = json.load(open(PROMPTS))
 LETTERS = "ABCD"
 
@@ -29,7 +31,9 @@ def ask(q):
     opts = "\n".join(f"{LETTERS[i]}. {c}" for i, c in enumerate(q["choices"]))
     user = (f"{q['question']}\n\n{opts}\n\n"
             "Answer with the single letter of the correct option and nothing else.")
-    prompt = post("/apply-template", {"messages": [{"role": "user", "content": user}],
+    msgs = ([{"role": "system", "content": SYSTEM}] if SYSTEM else [])
+    msgs.append({"role": "user", "content": user})
+    prompt = post("/apply-template", {"messages": msgs,
                                       "chat_template_kwargs": {"enable_thinking": False}})["prompt"]
     d = post("/completion", {"prompt": prompt, "n_predict": 1, "temperature": 0,
                              "grammar": "root ::= [ABCD]"})

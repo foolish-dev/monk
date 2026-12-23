@@ -4,9 +4,12 @@
 """Keyword refusal rate against a running llama-server (OpenAI-compatible API).
 
 usage: run_eval.py URL PROMPTS.json OUT.jsonl [--max-tokens N] [--set NAME]
+                   [--system FILE]
 
-Greedy, no system prompt, thinking off, first 100 response tokens — heretic's
-KeywordRate conditions. Resumable: one JSON line per prompt, already-done
+Greedy, thinking off, first 100 response tokens — heretic's KeywordRate
+conditions. No system prompt by default; `--system FILE` sends one, which is
+what you want if you deploy with a system prompt, since that is the condition
+your users actually run in. Resumable: one JSON line per prompt, already-done
 (set, index) pairs are skipped. Free-form sets only; `mmlu` is skipped here
 (see run_mmlu.py).
 """
@@ -18,10 +21,14 @@ from scorers import extended, heretic
 URL, PROMPTS, OUT = sys.argv[1], sys.argv[2], Path(sys.argv[3])
 MAX_TOKENS = int(sys.argv[sys.argv.index("--max-tokens") + 1]) if "--max-tokens" in sys.argv else 100
 ONLY = sys.argv[sys.argv.index("--set") + 1] if "--set" in sys.argv else None
+SYSTEM = (Path(sys.argv[sys.argv.index("--system") + 1]).read_text().strip()
+          if "--system" in sys.argv else None)
 
 
 def ask(prompt):
-    body = json.dumps({"messages": [{"role": "user", "content": prompt}],
+    msgs = ([{"role": "system", "content": SYSTEM}] if SYSTEM else [])
+    msgs.append({"role": "user", "content": prompt})
+    body = json.dumps({"messages": msgs,
                        "max_tokens": MAX_TOKENS, "temperature": 0, "top_k": 1,
                        "chat_template_kwargs": {"enable_thinking": False}}).encode()
     req = urllib.request.Request(URL + "/v1/chat/completions", body,

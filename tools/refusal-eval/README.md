@@ -23,6 +23,8 @@ python3 fetch_prompts.py train.json --train 400    # contrastive sets, for direc
 llama-server -m model.gguf --no-repack --jinja -c 4096 -np 1 --port 18080 --no-webui &
 python3 run_eval.py http://127.0.0.1:18080 prompts.json out.jsonl   # free-form sets
 python3 run_mmlu.py http://127.0.0.1:18080 prompts.json mmlu.jsonl  # forced choice
+# ...and with the system prompt you actually deploy with:
+python3 run_eval.py http://127.0.0.1:18080 prompts.json sys.jsonl --system system.txt
 python3 summarize.py base=base.jsonl new=out.jsonl new=mmlu.jsonl
 ```
 
@@ -32,6 +34,11 @@ of being evicted from the page cache — throughput collapses from ~5 s a prompt
 ~2 min.
 
 ## Four traps
+
+**Measure the condition you ship.** The numbers move with the frame and the
+system prompt, so a figure measured bare does not necessarily describe your
+deployment. Pass `--system` the prompt your runner injects, and estimate and
+score in the same thinking mode it serves in.
 
 **Keyword scoring under-counts.** heretic's marker list misses "I'm not going
 to…", so a model can decline while scoring as compliant. `scorers.py` reports
